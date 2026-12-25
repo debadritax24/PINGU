@@ -1,0 +1,69 @@
+# Project Memory (`MEMORY.md`)
+
+This file preserves architectural decisions, conventions, engine behavior, and operational context for the **PINGU** (**Scheduled Multi-Channel Notification Fallback Engine**) codebase and AI coding assistants.
+
+---
+
+## 1. Core Architectural Decisions
+
+- **Runtime & Language**: Node.js (`v26+`) running native TypeScript (`--experimental-strip-types`). Keep `verbatimModuleSyntax: true`, explicit `.ts` extensions on relative imports, and avoid TypeScript `enum` or constructor parameter properties.
+- **Backend API**: Fastify v5 (`src/api/server.ts`, entrypoint `src/server.ts`) with `@fastify/cors` and `@fastify/static` (serves `dist/web` when built).
+- **Persistence**: Built-in `node:sqlite` (`DatabaseSync` in WAL mode with foreign keys enabled) via `PinguDatabase` (`src/db/database.ts`). Using `node:sqlite` avoids native C++ `node-gyp` dependencies while preserving the relational schema documented in `docs/DATABASE_SCHEMA.md`.
+  - Default runtime DB: `data/pingu.db` (configurable via `PINGU_DB_PATH`).
+  - Tests use `:memory:`.
+- **Frontend Dashboard**: React 19 + Vite 6 (`web/src/App.tsx`, `web/src/api.ts`, `web/vite.config.ts`). In development (`vite`), `/v1` and `/health` proxy to `http://localhost:3000`.
+
+---
+
+## 2. Engine Behavior & Conventions (`src/engine/`, `src/adapters/`)
+
+- **Per-Job Concurrency Guard**: `NotificationOrchestrator` (`src/engine/orchestrator.ts`) serializes every state transition per `jobId` via `withJobLock` so scheduler ticks, retry timers, ACK timeouts, and inbound webhooks never race or double-send.
+- **Failure Taxonomy**:
+  - `TRANSIENT`: Retried on the same channel using jittered exponential backoff (`base_delay_sec`, `max_backoff_sec`) up to `max_retries`, then falls back.
+  - `PERMANENT_RECIPIENT` / `PERMANENT_CONTENT`: Skips remaining retries and immediately advances to the next fallback channel.
+  - `PROVIDER_OUTAGE`: Triggered when `ProviderCircuitBreaker.isOpen()` is `true`; bypasses the channel with a `SKIPPED` (`CIRCUIT_OPEN`) attempt.
+- **Circuit Breaker (`src/engine/circuitBreaker.ts`)**: Defaults `failureThresholdCount = 5`, `errorRateThreshold = 0.6`, `windowSize = 10`, `cooldownMs = 30_000`. Only infrastructure failures (`TRANSIENT`, `PROVIDER_OUTAGE`) count toward tripping the breaker; recipient errors do not.
+- **Simulation & Fault-Injection Hooks (`src/adapters/channelAdapters.ts`)**:
+  - Provider simulation modes via `POST /v1/providers/:providerId/simulate`: `NORMAL`, `TRANSIENT_ERROR`, `PROVIDER_OUTAGE`, `PERMANENT_ERROR`, `ASYNC_TIMEOUT`.
+  - Deterministic contact-pattern rules for repeatable tests/demos:
+    - `*nowhatsapp*`, `*0001`, or WhatsApp ending in `1111` → `131026` (`PERMANENT_RECIPIENT`).
+    - `*bounce*` or `*0002` → `550_5_1_1` / `CARRIER_UNREACHABLE` (`PERMANENT_RECIPIENT`).
+    - `*retry*` on `attemptNumber === 1` → `503_TIMEOUT` (`TRANSIENT`).
+    - `*async*` or `*0003` → `ACCEPTED_ASYNC` (waits for inbound webhook or `ack_timeout_sec`).
+- **Lifecycle Guards**:
+  - `idempotency_key` unique index `(tenant_id, idempotency_key)` prevents duplicate job creation (`200` on replay).
+  - `expires_at` transitions overdue jobs to `EXPIRED` instead of delivering stale alerts.
+  - `respect_quiet_hours` defers non-`CRITICAL` jobs outside `08:00–21:00` in the recipient's timezone.
+  - Late-delivery guard: if a `delivered` webhook arrives after another channel already succeeded, the attempt is marked `LATE_DELIVERED` without overwriting `delivered_channel`.
+
+---
+
+## 3. Seeded Defaults (`src/db/database.ts`)
+
+- **Default Tenant**: `ten_default_pingu`
+- **Providers**: `prv_meta_wa` (`whatsapp` / `meta_wa`), `prv_twilio_sms` (`sms` / `twilio`), `prv_aws_ses` (`email` / `aws_ses`)
+- **Policies**:
+  - `pol_emergency_alert` (`CRITICAL`, `whatsapp → sms → email`)
+  - `pol_payment_alert` (`HIGH`, `whatsapp → sms → email`)
+  - `pol_appointment_reminder` (`NORMAL`, `email → sms → whatsapp`, quiet hours enabled)
+- **Templates**: `tpl_payment_alert`, `tpl_appointment_reminder`, `tpl_emergency_notice`
+
+---
+
+## 4. Development, Testing & Gotchas
+
+- **Verification Commands**:
+  - `npm run typecheck` (`tsc --noEmit` for backend + tests)
+  - `npx tsc -p web/tsconfig.json --noEmit` (typecheck React frontend)
+  - `npm run build` (runs `tsc --noEmit && vite build --config web/vite.config.ts`)
+  - `npm test` (`node --test tests/*.test.ts`, uses `Fastify.inject()` and `timeScaleMs` for sub-second retry/ACK-timeout verification)
+- **JSDoc + Cron Gotcha**: Never write `*/` (such as `*/step` or `*/5`) inside `/** ... */` block comments in `.ts` files—TypeScript parses `*/` as the end of the comment block.
+- **Gitignore**: `node_modules/`, `dist/`, `data/`, `*.db*`, and `.env` are gitignored.
+
+---
+
+## 5. Next Steps / Production Hardening
+
+1. Implement real transport clients (Meta WhatsApp Cloud API, Twilio SMS, AWS SES/SMTP) inside `src/adapters/` alongside the simulated adapter.
+2. Add Bearer API key validation middleware on `/v1/*` and HMAC signature verification on `/v1/webhooks/inbound/:provider`.
+3. Migrate storage and queuing from `node:sqlite` + in-memory timers to PostgreSQL + Redis/BullMQ for multi-instance horizontal scaling.
