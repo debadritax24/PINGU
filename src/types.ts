@@ -1,0 +1,176 @@
+export type Channel = 'whatsapp' | 'sms' | 'email';
+
+export type FailureClass =
+  | 'TRANSIENT'
+  | 'PERMANENT_RECIPIENT'
+  | 'PERMANENT_CONTENT'
+  | 'PROVIDER_OUTAGE';
+
+export type JobStatus =
+  | 'SCHEDULED'
+  | 'QUEUED'
+  | 'DISPATCHING'
+  | 'RETRY_WAIT'
+  | 'AWAITING_ACK'
+  | 'DELIVERED'
+  | 'FAILED'
+  | 'CANCELED'
+  | 'EXPIRED';
+
+export type AttemptStatus =
+  | 'SKIPPED'
+  | 'AWAITING_ACK'
+  | 'DELIVERED'
+  | 'LATE_DELIVERED'
+  | 'RETRY_SCHEDULED'
+  | 'TIMED_OUT'
+  | 'FAILED';
+
+export type PolicyPriority = 'CRITICAL' | 'HIGH' | 'NORMAL' | 'LOW';
+
+export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+
+export type SimulationMode =
+  | 'NORMAL'
+  | 'TRANSIENT_ERROR'
+  | 'PROVIDER_OUTAGE'
+  | 'PERMANENT_ERROR'
+  | 'ASYNC_TIMEOUT';
+
+export interface ProviderConfig {
+  id: string;
+  tenant_id: string;
+  channel: Channel;
+  provider_name: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface FallbackPolicyStep {
+  id: string;
+  policy_id: string;
+  step_order: number;
+  channel: Channel;
+  provider_config_id: string;
+  provider_name: string;
+  max_retries: number;
+  base_delay_sec: number;
+  max_backoff_sec: number;
+  ack_timeout_sec: number;
+}
+
+export interface FallbackPolicy {
+  id: string;
+  tenant_id: string;
+  name: string;
+  priority: PolicyPriority;
+  treat_unacked_as_failure: boolean;
+  respect_quiet_hours: boolean;
+  created_at: string;
+  steps: FallbackPolicyStep[];
+}
+
+export interface ChannelTemplateVariant {
+  subject?: string;
+  body: string;
+  provider_template_id?: string;
+}
+
+export interface NotificationTemplate {
+  id: string;
+  tenant_id: string;
+  slug: string;
+  name: string;
+  channel_variants: Partial<Record<Channel, ChannelTemplateVariant>>;
+  created_at: string;
+}
+
+export interface RecipientInfo {
+  id?: string;
+  email?: string;
+  phone_sms?: string;
+  phone_whatsapp?: string;
+  timezone?: string;
+  opt_outs?: Channel[];
+}
+
+export interface NotificationPayload {
+  variables?: Record<string, string>;
+  message_override?: Partial<Record<Channel, ChannelTemplateVariant>>;
+}
+
+export interface NotificationJob {
+  id: string;
+  tenant_id: string;
+  idempotency_key: string | null;
+  policy_id: string;
+  template_id: string | null;
+  recurring_schedule_id: string | null;
+  recipient: RecipientInfo;
+  payload: NotificationPayload;
+  metadata: Record<string, unknown>;
+  status: JobStatus;
+  current_step_index: number;
+  current_retry: number;
+  delivered_channel: Channel | null;
+  failure_reason: string | null;
+  scheduled_at: string;
+  expires_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface DeliveryAttempt {
+  id: string;
+  job_id: string;
+  step_order: number;
+  attempt_number: number;
+  channel: Channel;
+  provider_config_id: string | null;
+  provider_name: string | null;
+  provider_msg_id: string | null;
+  status: AttemptStatus;
+  error_class: FailureClass | null;
+  error_code: string | null;
+  error_message: string | null;
+  latency_ms: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeliveryLog {
+  id: number;
+  job_id: string;
+  attempt_id: string | null;
+  event_type: string;
+  channel: Channel | null;
+  details: Record<string, unknown>;
+  occurred_at: string;
+}
+
+export interface RecurringSchedule {
+  id: string;
+  tenant_id: string;
+  name: string;
+  cron_expression: string;
+  timezone: string;
+  policy_id: string;
+  template_id: string | null;
+  recipient: RecipientInfo;
+  payload: NotificationPayload;
+  next_run_at: string;
+  status: 'ACTIVE' | 'PAUSED' | 'COMPLETED';
+  created_at: string;
+}
+
+export interface ProviderHealthStatus {
+  provider_config_id: string;
+  provider_name: string;
+  channel: Channel;
+  circuit_state: CircuitState;
+  simulation_mode: SimulationMode;
+  consecutive_failures: number;
+  recent_error_rate: number;
+  recent_sample_count: number;
+  opened_until: string | null;
+}

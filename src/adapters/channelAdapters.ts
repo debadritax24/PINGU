@@ -1,0 +1,267 @@
+import crypto from 'node:crypto';
+import type {
+  Channel,
+  ChannelTemplateVariant,
+  FailureClass,
+  NotificationPayload,
+  NotificationTemplate,
+  RecipientInfo,
+  SimulationMode,
+} from '../types.ts';
+
+export interface RenderedChannelMessage {
+  channel: Channel;
+  to: string;
+  subject?: string;
+  body: string;
+  providerTemplateId?: string;
+}
+
+export type AdapterSendOutcome =
+  | {
+      outcome: 'DELIVERED_SYNC';
+      providerMsgId: string;
+      latencyMs: number;
+    }
+  | {
+      outcome: 'ACCEPTED_ASYNC';
+      providerMsgId: string;
+      latencyMs: number;
+    }
+  | {
+      outcome: 'ERROR';
+      errorClass: FailureClass;
+      errorCode: string;
+      errorMessage: string;
+      latencyMs: number;
+    };
+
+export interface NormalizedWebhookReceipt {
+  providerMsgId: string;
+  status: 'delivered' | 'failed';
+  errorClass?: FailureClass;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface ChannelAdapter {
+  readonly channel: Channel;
+  getContact(recipient: RecipientInfo): string | undefined;
+  validateContact(contact: string): { valid: boolean; reason?: string };
+  renderPayload(
+    recipient: RecipientInfo,
+    payload: NotificationPayload,
+    template?: NotificationTemplate
+  ): RenderedChannelMessage;
+  send(
+    message: RenderedChannelMessage,
+    simulationMode: SimulationMode,
+    attemptNumber: number
+  ): Promise<AdapterSendOutcome>;
+  parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt;
+}
+
+function interpolate(text: string, variables: Record<string, string> = {}): string {
+  return text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, key: string) => {
+    return variables[key] ?? `{{${key}}}`;
+  });
+}
+
+function resolveVariant(
+  channel: Channel,
+  payload: NotificationPayload,
+  template?: NotificationTemplate
+): ChannelTemplateVariant {
+  const override = payload.message_override?.[channel];
+  const tplVariant = template?.channel_variants?.[channel];
+  const fallbackBody =
+    override?.body ??
+    tplVariant?.body ??
+    payload.message_override?.sms?.body ??
+    payload.message_override?.email?.body ??
+    payload.message_override?.whatsapp?.body ??
+    'Notification from PINGU';
+
+  return {
+    subject: override?.subject ?? tplVariant?.subject,
+    body: fallbackBody,
+    provider_template_id: override?.provider_template_id ?? tplVariant?.provider_template_id,
+  };
+}
+
+class BaseSimulatedAdapter implements ChannelAdapter {
+  public readonly channel: Channel;
+  private readonly msgPrefix: string;
+
+  constructor(channel: Channel, msgPrefix: string) {
+    this.channel = channel;
+    this.msgPrefix = msgPrefix;
+  }
+
+  public getContact(recipient: RecipientInfo): string | undefined {
+    if (this.channel === 'email') return recipient.email?.trim() || undefined;
+    if (this.channel === 'sms') return recipient.phone_sms?.trim() || undefined;
+    return recipient.phone_whatsapp?.trim() || undefined;
+  }
+
+  public validateContact(contact: string): { valid: boolean; reason?: string } {
+    if (this.channel === 'email') {
+      const ok = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact);
+      return ok ? { valid: true } : { valid: false, reason: 'INVALID_EMAIL_FORMAT' };
+    }
+    const ok = /^\+?[1-9]\d{6,14}$/.test(contact.replace(/[\s-]/g, ''));
+    return ok ? { valid: true } : { valid: false, reason: 'INVALID_PHONE_FORMAT' };
+  }
+
+  public renderPayload(
+    recipient: RecipientInfo,
+    payload: NotificationPayload,
+    template?: NotificationTemplate
+  ): RenderedChannelMessage {
+    const to = this.getContact(recipient) ?? '';
+    const variant = resolveVariant(this.channel, payload, template);
+    const vars = payload.variables ?? {};
+    return {
+      channel: this.channel,
+      to,
+      subject: variant.subject ? interpolate(variant.subject, vars) : undefined,
+      body: interpolate(variant.body, vars),
+      providerTemplateId: variant.provider_template_id,
+    };
+  }
+
+  public async send(
+    message: RenderedChannelMessage,
+    simulationMode: SimulationMode,
+    attemptNumber: number
+  ): Promise<AdapterSendOutcome> {
+    const start = Date.now();
+    // Deterministic tiny delay simulating provider network I/O
+    await new Promise((r) => setTimeout(r, 15));
+    const latencyMs = Date.now() - start;
+
+    // 1. Provider-level simulation mode overrides (useful for live dashboard testing)
+    if (simulationMode === 'PROVIDER_OUTAGE') {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'PROVIDER_OUTAGE',
+        errorCode: '503_CIRCUIT_OPEN',
+        errorMessage: `${this.channel} provider is in simulated outage`,
+        latencyMs,
+      };
+    }
+
+    if (simulationMode === 'TRANSIENT_ERROR') {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'TRANSIENT',
+        errorCode: '429_RATE_LIMITED',
+        errorMessage: `Simulated transient throttling on ${this.channel} (attempt ${attemptNumber})`,
+        latencyMs,
+      };
+    }
+
+    if (simulationMode === 'PERMANENT_ERROR') {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'PERMANENT_RECIPIENT',
+        errorCode: this.channel === 'whatsapp' ? '131026' : this.channel === 'sms' ? '21211' : '550_BOUNCE',
+        errorMessage: `Simulated permanent recipient failure on ${this.channel}`,
+        latencyMs,
+      };
+    }
+
+    if (simulationMode === 'ASYNC_TIMEOUT') {
+      return {
+        outcome: 'ACCEPTED_ASYNC',
+        providerMsgId: `${this.msgPrefix}_${crypto.randomBytes(5).toString('hex')}`,
+        latencyMs,
+      };
+    }
+
+    // 2. Contact-pattern rules for repeatable end-to-end scenario testing
+    const target = message.to.toLowerCase();
+    if (
+      target.includes('nowhatsapp') ||
+      target.endsWith('0001') ||
+      (this.channel === 'whatsapp' && target.endsWith('1111'))
+    ) {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'PERMANENT_RECIPIENT',
+        errorCode: '131026',
+        errorMessage: 'Recipient phone number is not registered on WhatsApp',
+        latencyMs,
+      };
+    }
+
+    if (target.includes('bounce') || target.endsWith('0002')) {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'PERMANENT_RECIPIENT',
+        errorCode: this.channel === 'email' ? '550_5_1_1' : 'CARRIER_UNREACHABLE',
+        errorMessage: `Permanent delivery failure for ${message.to}`,
+        latencyMs,
+      };
+    }
+
+    if (target.includes('retry') && attemptNumber === 1) {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'TRANSIENT',
+        errorCode: '503_TIMEOUT',
+        errorMessage: `Temporary upstream timeout on attempt #1 for ${this.channel}`,
+        latencyMs,
+      };
+    }
+
+    if (target.includes('async') || target.endsWith('0003')) {
+      return {
+        outcome: 'ACCEPTED_ASYNC',
+        providerMsgId: `${this.msgPrefix}_${crypto.randomBytes(5).toString('hex')}`,
+        latencyMs,
+      };
+    }
+
+    return {
+      outcome: 'DELIVERED_SYNC',
+      providerMsgId: `${this.msgPrefix}_${crypto.randomBytes(5).toString('hex')}`,
+      latencyMs,
+    };
+  }
+
+  public parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt {
+    const providerMsgId = String(body['provider_msg_id'] ?? '');
+    const rawStatus = String(body['status'] ?? '').toLowerCase();
+    if (!providerMsgId) {
+      throw new Error('Webhook payload missing provider_msg_id');
+    }
+
+    if (rawStatus === 'delivered' || rawStatus === 'read' || rawStatus === 'sent') {
+      return { providerMsgId, status: 'delivered' };
+    }
+
+    const rawClass = String(body['error_class'] ?? 'PERMANENT_RECIPIENT').toUpperCase();
+    const errorClass: FailureClass =
+      rawClass === 'TRANSIENT' ||
+      rawClass === 'PERMANENT_RECIPIENT' ||
+      rawClass === 'PERMANENT_CONTENT' ||
+      rawClass === 'PROVIDER_OUTAGE'
+        ? rawClass
+        : 'PERMANENT_RECIPIENT';
+
+    return {
+      providerMsgId,
+      status: 'failed',
+      errorClass,
+      errorCode: String(body['error_code'] ?? 'PROVIDER_FAILED'),
+      errorMessage: String(body['error_message'] ?? `Provider reported status "${rawStatus}"`),
+    };
+  }
+}
+
+export const CHANNEL_ADAPTERS: Record<Channel, ChannelAdapter> = {
+  whatsapp: new BaseSimulatedAdapter('whatsapp', 'wa'),
+  sms: new BaseSimulatedAdapter('sms', 'sm'),
+  email: new BaseSimulatedAdapter('email', 'em'),
+};
