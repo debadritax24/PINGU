@@ -114,9 +114,21 @@ export interface AnalyticsSummary {
   delivered_by_channel: Record<Channel, number>;
 }
 
+function getApiKey(): string {
+  try {
+    return window.localStorage.getItem('pingu_api_key') || 'pingu_dev_key';
+  } catch {
+    return 'pingu_dev_key';
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${getApiKey()}`,
+      ...(init?.headers ?? {}),
+    },
     ...init,
   });
   const data = await res.json();

@@ -57,6 +57,7 @@ export class NotificationOrchestrator {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private readonly activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly jobLocks = new Map<string, Promise<void>>();
+  private readonly workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
   private stopped = false;
 
   constructor(
@@ -82,11 +83,22 @@ export class NotificationOrchestrator {
 
   public async recoverPendingJobs(): Promise<number> {
     if (this.stopped) return 0;
-    const jobs = this.db.findRecoverableJobs();
+    const nowIso = new Date().toISOString();
+    const jobs = this.db.findRecoverableJobs(nowIso);
     const nowMs = Date.now();
 
     for (const job of jobs) {
       if (this.stopped) break;
+
+      if (job.status === 'SCHEDULED' && job.expires_at && nowMs >= new Date(job.expires_at).getTime()) {
+        this.db.appendLog({
+          job_id: job.id,
+          event_type: 'RECOVERY_EXPIRED',
+          details: { expires_at: job.expires_at },
+        });
+        this.scheduleTimer(`dispatch:${job.id}`, 5, () => this.processJobStep(job.id));
+        continue;
+      }
 
       if (job.status === 'QUEUED' || job.status === 'DISPATCHING') {
         this.db.appendLog({
@@ -161,6 +173,19 @@ export class NotificationOrchestrator {
         this.jobLocks.delete(jobId);
       }
     }
+  }
+
+  private async withJobLease(jobId: string, fn: () => Promise<void>): Promise<void> {
+    await this.withJobLock(jobId, async () => {
+      if (!this.db.claimJobLease(jobId, this.workerId)) {
+        return;
+      }
+      try {
+        await fn();
+      } finally {
+        this.db.releaseJobLease(jobId, this.workerId);
+      }
+    });
   }
 
   private scheduleTimer(key: string, delayMs: number, fn: () => Promise<void>): void {
@@ -268,6 +293,8 @@ export class NotificationOrchestrator {
       scheduled_at: targetDate.toISOString(),
       next_retry_at: null,
       ack_deadline_at: null,
+      lease_owner: null,
+      lease_expires_at: null,
       expires_at: input.expires_at ? new Date(input.expires_at).toISOString() : null,
       completed_at: null,
       created_at: nowIso,
@@ -375,21 +402,22 @@ export class NotificationOrchestrator {
     const now = new Date();
     const nowIso = now.toISOString();
 
-    // 1. Trigger due recurring schedules
-    const dueSchedules = this.db.findDueRecurringSchedules(nowIso);
-    for (const sched of dueSchedules) {
+    // 1. Atomically claim and advance due recurring schedules
+    const claimedSchedules = this.db.claimDueRecurringSchedules(nowIso, (sched) =>
+      computeNextRunAfter(sched.cron_expression, now, sched.timezone).toISOString()
+    );
+    for (const { schedule: sched, slotRunAt } of claimedSchedules) {
       try {
-        const nextRun = computeNextRunAfter(sched.cron_expression, now, sched.timezone);
-        this.db.updateRecurringSchedule(sched.id, { next_run_at: nextRun.toISOString() });
         await this.scheduleNotification({
           tenant_id: sched.tenant_id,
+          idempotency_key: `cron:${sched.id}:${slotRunAt}`,
           policy_id: sched.policy_id,
           template_id: sched.template_id,
           recurring_schedule_id: sched.id,
           recipient: sched.recipient,
           variables: sched.payload.variables,
           message_override: sched.payload.message_override,
-          metadata: { recurring_schedule_id: sched.id },
+          metadata: { recurring_schedule_id: sched.id, slot_run_at: slotRunAt },
         });
       } catch {
         // Keep scheduler loop resilient
@@ -418,7 +446,7 @@ export class NotificationOrchestrator {
   }
 
   public async processJobStep(jobId: string): Promise<void> {
-    await this.withJobLock(jobId, async () => {
+    await this.withJobLease(jobId, async () => {
       const job = this.db.getJob(jobId);
       if (!job) return;
 

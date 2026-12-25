@@ -125,6 +125,8 @@ export interface NotificationJob {
   scheduled_at: string;
   next_retry_at: string | null;
   ack_deadline_at: string | null;
+  lease_owner: string | null;
+  lease_expires_at: string | null;
   expires_at: string | null;
   completed_at: string | null;
   created_at: string;
@@ -184,6 +186,27 @@ export interface ProviderHealthRecord {
   last_success_at: string | null;
   last_error_at: string | null;
   updated_at: string;
+}
+
+export type ApiKeyRole = 'ADMIN' | 'DEVELOPER' | 'VIEWER';
+
+export interface ApiKeyRecord {
+  id: string;
+  tenant_id: string;
+  name: string;
+  key_prefix: string;
+  role: ApiKeyRole;
+  is_active: boolean;
+  last_used_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface AuthContext {
+  tenantId: string;
+  apiKeyId: string;
+  role: ApiKeyRole;
 }
 
 export interface ProviderHealthStatus {

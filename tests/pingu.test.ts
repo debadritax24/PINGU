@@ -1,10 +1,28 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import type { InjectOptions } from 'fastify';
 import { buildPinguServer, type PinguAppContext } from '../src/api/server.ts';
 import { computeNextRunAfter } from '../src/engine/cron.ts';
+
+const DEV_AUTH = { authorization: 'Bearer pingu_dev_key' };
+
+function withAuth(app: PinguAppContext['app']) {
+  const original = app.inject.bind(app);
+  app.inject = ((opts: InjectOptions | string) => {
+    if (typeof opts === 'string') {
+      return original({ method: 'GET', url: opts, headers: DEV_AUTH });
+    }
+    return original({
+      ...opts,
+      headers: { ...DEV_AUTH, ...(opts.headers ?? {}) },
+    });
+  }) as typeof app.inject;
+  return original;
+}
 
 async function waitFor(
   predicate: () => Promise<boolean> | boolean,
@@ -28,15 +46,17 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
     }
   });
 
-  async function createTestApp(timeScaleMs: number = 10) {
+  async function createTestApp(timeScaleMs: number = 10, rateLimitMax?: number) {
     const ctx = await buildPinguServer({
       dbPath: ':memory:',
       pollIntervalMs: 50,
       timeScaleMs,
       startScheduler: true,
+      rateLimitMax,
     });
+    const rawInject = withAuth(ctx.app);
     contexts.push(ctx);
-    return ctx;
+    return { ...ctx, rawInject };
   }
 
   it('computes next cron run deterministically', () => {
@@ -391,6 +411,7 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
         timeScaleMs: 200,
         startScheduler: true,
       });
+      withAuth(ctx1.app);
 
       // Trip email circuit breaker and persist it
       await ctx1.app.inject({
@@ -428,6 +449,7 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
         timeScaleMs: 5,
         startScheduler: true,
       });
+      withAuth(ctx2.app);
       contexts.push(ctx2);
 
       // Verify circuit breaker state survived restart
@@ -446,6 +468,407 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
       assert.ok(recovered.timeline.some((e: { event_type: string }) => e.event_type === 'RECOVERY_ACK_ARMED'));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces Bearer API key authentication, RBAC roles, key rotation, and revocation', async () => {
+    const { app, rawInject } = await createTestApp();
+
+    // Missing token -> 401
+    const unauth = await rawInject({ method: 'GET', url: '/v1/notifications' });
+    assert.equal(unauth.statusCode, 401);
+    assert.equal(unauth.json().error.code, 'UNAUTHORIZED');
+
+    // Invalid token -> 401
+    const badAuth = await rawInject({
+      method: 'GET',
+      url: '/v1/notifications',
+      headers: { authorization: 'Bearer invalid_secret_123' },
+    });
+    assert.equal(badAuth.statusCode, 401);
+
+    // Create VIEWER key using ADMIN key
+    const viewerRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/keys',
+      payload: { name: 'Readonly Observer', role: 'VIEWER' },
+    });
+    assert.equal(viewerRes.statusCode, 201);
+    const { api_key: viewerKey, record: viewerRec } = viewerRes.json() as {
+      api_key: string;
+      record: { id: string };
+    };
+
+    // VIEWER can read but cannot mutate
+    const viewerGet = await rawInject({
+      method: 'GET',
+      url: '/v1/notifications',
+      headers: { authorization: `Bearer ${viewerKey}` },
+    });
+    assert.equal(viewerGet.statusCode, 200);
+
+    const viewerPost = await rawInject({
+      method: 'POST',
+      url: '/v1/notifications',
+      headers: { authorization: `Bearer ${viewerKey}` },
+      payload: { policy_id: 'pol_payment_alert', recipient: { email: 'a@b.com' } },
+    });
+    assert.equal(viewerPost.statusCode, 403);
+    assert.equal(viewerPost.json().error.code, 'FORBIDDEN');
+
+    // Rotate key -> old key stops working, new key works
+    const rotRes = await app.inject({
+      method: 'POST',
+      url: `/v1/auth/keys/${viewerRec.id}/rotate`,
+    });
+    assert.equal(rotRes.statusCode, 200);
+    const { api_key: rotatedKey, record: rotatedRec } = rotRes.json() as {
+      api_key: string;
+      record: { id: string };
+    };
+
+    const oldKeyRes = await rawInject({
+      method: 'GET',
+      url: '/v1/notifications',
+      headers: { authorization: `Bearer ${viewerKey}` },
+    });
+    assert.equal(oldKeyRes.statusCode, 401);
+
+    const newKeyRes = await rawInject({
+      method: 'GET',
+      url: '/v1/notifications',
+      headers: { authorization: `Bearer ${rotatedKey}` },
+    });
+    assert.equal(newKeyRes.statusCode, 200);
+
+    // Revoke rotated key
+    const revRes = await app.inject({
+      method: 'POST',
+      url: `/v1/auth/keys/${rotatedRec.id}/revoke`,
+    });
+    assert.equal(revRes.statusCode, 200);
+
+    const afterRevoke = await rawInject({
+      method: 'GET',
+      url: '/v1/notifications',
+      headers: { authorization: `Bearer ${rotatedKey}` },
+    });
+    assert.equal(afterRevoke.statusCode, 401);
+  });
+
+  it('enforces tenant isolation across notifications', async () => {
+    const { app, db, rawInject } = await createTestApp();
+
+    // Create notification in Tenant A
+    const createA = await app.inject({
+      method: 'POST',
+      url: '/v1/notifications',
+      payload: {
+        policy_id: 'pol_payment_alert',
+        recipient: { email: 'tenant-a@example.com' },
+      },
+    });
+    const jobA = createA.json().notification_id as string;
+
+    // Create Tenant B and its API key
+    const tenantB = db.createTenantWithKey({ name: 'Tenant B' });
+
+    const listB = await rawInject({
+      method: 'GET',
+      url: '/v1/notifications',
+      headers: { authorization: `Bearer ${tenantB.api_key}` },
+    });
+    assert.equal(listB.statusCode, 200);
+    assert.equal(listB.json().items.length, 0);
+
+    const getAFromB = await rawInject({
+      method: 'GET',
+      url: `/v1/notifications/${jobA}`,
+      headers: { authorization: `Bearer ${tenantB.api_key}` },
+    });
+    assert.equal(getAFromB.statusCode, 404);
+  });
+
+  it('enforces per-tenant rate limiting (429)', async () => {
+    const { app } = await createTestApp(10, 3);
+    for (let i = 0; i < 3; i++) {
+      const ok = await app.inject({ method: 'GET', url: '/v1/policies' });
+      assert.equal(ok.statusCode, 200);
+    }
+    const blocked = await app.inject({ method: 'GET', url: '/v1/policies' });
+    assert.equal(blocked.statusCode, 429);
+    assert.equal(blocked.json().error.code, 'RATE_LIMITED');
+  });
+
+  it('verifies HMAC-SHA256 inbound webhook signatures and rejects invalid ones', async () => {
+    const { app, rawInject } = await createTestApp(500);
+    const prevSecret = process.env['PINGU_WEBHOOK_SECRET_META_WA'];
+    process.env['PINGU_WEBHOOK_SECRET_META_WA'] = 'test_wh_secret';
+
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/notifications',
+        payload: {
+          policy_id: 'pol_payment_alert',
+          recipient: { phone_whatsapp: '+919876540003', phone_sms: '+919876543210' },
+        },
+      });
+      const { notification_id } = res.json() as { notification_id: string };
+
+      await waitFor(async () => {
+        const d = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+        return d.status === 'AWAITING_ACK';
+      });
+      const awaiting = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+      const waMsgId = awaiting.attempts[0].provider_msg_id as string;
+
+      const payload = { provider_msg_id: waMsgId, status: 'delivered' };
+
+      // Missing signature -> 401
+      const missingSig = await rawInject({
+        method: 'POST',
+        url: '/v1/webhooks/inbound/meta_wa',
+        payload,
+      });
+      assert.equal(missingSig.statusCode, 401);
+      assert.equal(missingSig.json().error.code, 'INVALID_WEBHOOK_SIGNATURE');
+
+      // Invalid signature -> 401
+      const badSig = await rawInject({
+        method: 'POST',
+        url: '/v1/webhooks/inbound/meta_wa',
+        headers: { 'x-pingu-webhook-signature': 'v1=0000deadbeef' },
+        payload,
+      });
+      assert.equal(badSig.statusCode, 401);
+
+      // Valid HMAC-SHA256 signature -> 200
+      const validHmac = crypto
+        .createHmac('sha256', 'test_wh_secret')
+        .update(JSON.stringify(payload))
+        .digest('hex');
+
+      const goodSig = await rawInject({
+        method: 'POST',
+        url: '/v1/webhooks/inbound/meta_wa',
+        headers: {
+          'x-pingu-webhook-signature': `v1=${validHmac}`,
+          'x-pingu-timestamp': String(Math.floor(Date.now() / 1000)),
+        },
+        payload,
+      });
+      assert.equal(goodSig.statusCode, 200);
+      assert.equal(goodSig.json().action, 'MARKED_DELIVERED');
+    } finally {
+      if (prevSecret === undefined) {
+        delete process.env['PINGU_WEBHOOK_SECRET_META_WA'];
+      } else {
+        process.env['PINGU_WEBHOOK_SECRET_META_WA'] = prevSecret;
+      }
+    }
+  });
+
+  it('recovers RETRY_WAIT and expired scheduled jobs across backend restart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pingu-retry-restart-'));
+    const dbPath = path.join(tmpDir, 'pingu.db');
+
+    try {
+      const ctx1 = await buildPinguServer({
+        dbPath,
+        pollIntervalMs: 5000,
+        timeScaleMs: 200, // slow retry timer so we can shut down during RETRY_WAIT
+        startScheduler: true,
+      });
+      withAuth(ctx1.app);
+
+      const polRes = await ctx1.app.inject({
+        method: 'POST',
+        url: '/v1/policies',
+        payload: {
+          name: 'Retry Recovery Policy',
+          priority: 'HIGH',
+          respect_quiet_hours: false,
+          steps: [
+            { channel: 'email', max_retries: 2, base_delay_sec: 2, max_backoff_sec: 5, ack_timeout_sec: 10 },
+          ],
+        },
+      });
+      const policyId = polRes.json().id as string;
+
+      // Job 1: enters RETRY_WAIT on attempt #1
+      const retryRes = await ctx1.app.inject({
+        method: 'POST',
+        url: '/v1/notifications',
+        payload: {
+          policy_id: policyId,
+          recipient: { email: 'retry.persist@example.com' },
+        },
+      });
+      const retryJobId = retryRes.json().notification_id as string;
+
+      await waitFor(async () => {
+        const d = (await ctx1.app.inject({ method: 'GET', url: `/v1/notifications/${retryJobId}` })).json();
+        return d.status === 'RETRY_WAIT' && Boolean(d.next_retry_at);
+      });
+
+      // Job 2: scheduled in the future, with expires_at already near-past
+      const expRes = await ctx1.app.inject({
+        method: 'POST',
+        url: '/v1/notifications',
+        payload: {
+          policy_id: policyId,
+          scheduled_at: new Date(Date.now() + 60_000).toISOString(),
+          expires_at: new Date(Date.now() - 1000).toISOString(),
+          recipient: { email: 'expired@example.com' },
+        },
+      });
+      const expJobId = expRes.json().notification_id as string;
+
+      await ctx1.app.close();
+
+      // Boot instance 2 with fast timeScaleMs
+      const ctx2 = await buildPinguServer({
+        dbPath,
+        pollIntervalMs: 40,
+        timeScaleMs: 5,
+        startScheduler: true,
+      });
+      withAuth(ctx2.app);
+      contexts.push(ctx2);
+
+      await waitFor(async () => {
+        const r = (await ctx2.app.inject({ method: 'GET', url: `/v1/notifications/${retryJobId}` })).json();
+        const e = (await ctx2.app.inject({ method: 'GET', url: `/v1/notifications/${expJobId}` })).json();
+        return r.status === 'DELIVERED' && e.status === 'EXPIRED';
+      });
+
+      const recovered = (await ctx2.app.inject({ method: 'GET', url: `/v1/notifications/${retryJobId}` })).json();
+      assert.equal(recovered.attempts.length, 2);
+      assert.ok(recovered.timeline.some((e: { event_type: string }) => e.event_type === 'RECOVERY_RETRY_ARMED'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents concurrent worker double-claims and lease collisions', async () => {
+    const { db } = await createTestApp();
+    const jobId = 'ntf_concurrent_test';
+    const nowIso = new Date().toISOString();
+
+    db.insertJob({
+      id: jobId,
+      tenant_id: 'ten_default_pingu',
+      idempotency_key: null,
+      policy_id: 'pol_payment_alert',
+      template_id: null,
+      recurring_schedule_id: null,
+      recipient: { email: 'concurrent@example.com' },
+      payload: { variables: {} },
+      metadata: {},
+      status: 'SCHEDULED',
+      current_step_index: 0,
+      current_retry: 0,
+      delivered_channel: null,
+      failure_reason: null,
+      last_error: null,
+      scheduled_at: nowIso,
+      next_retry_at: null,
+      ack_deadline_at: null,
+      lease_owner: null,
+      lease_expires_at: null,
+      expires_at: null,
+      completed_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+
+    const claim1 = db.claimDueJobs(nowIso);
+    const claim2 = db.claimDueJobs(nowIso);
+    assert.equal(claim1.length, 1);
+    assert.equal(claim2.length, 0);
+
+    // Worker lease exclusivity
+    assert.equal(db.claimJobLease(jobId, 'worker_a', 10_000), true);
+    assert.equal(db.claimJobLease(jobId, 'worker_b', 10_000), false);
+    db.releaseJobLease(jobId, 'worker_a');
+    assert.equal(db.claimJobLease(jobId, 'worker_b', 10_000), true);
+  });
+
+  it('transitions circuit breaker OPEN -> HALF_OPEN -> CLOSED on recovery', async () => {
+    const { db } = await createTestApp();
+    const { ProviderCircuitBreaker } = await import('../src/engine/circuitBreaker.ts');
+    const cb = new ProviderCircuitBreaker({
+      db,
+      failureThresholdCount: 2,
+      cooldownMs: 50,
+    });
+
+    const t0 = 1_000_000;
+    cb.recordFailure('prv_aws_ses', true, t0);
+    cb.recordFailure('prv_aws_ses', true, t0 + 1);
+    assert.equal(cb.isOpen('prv_aws_ses', t0 + 10), true);
+
+    // After cooldown -> HALF_OPEN (allows probe)
+    assert.equal(cb.isOpen('prv_aws_ses', t0 + 60), false);
+    const halfOpen = cb.getHealthStatuses(db.listProviders(), t0 + 60).find(
+      (p) => p.provider_config_id === 'prv_aws_ses'
+    );
+    assert.equal(halfOpen?.circuit_state, 'HALF_OPEN');
+
+    // Probe succeeds -> CLOSED
+    cb.recordSuccess('prv_aws_ses', t0 + 70);
+    const closed = cb.getHealthStatuses(db.listProviders(), t0 + 70).find(
+      (p) => p.provider_config_id === 'prv_aws_ses'
+    );
+    assert.equal(closed?.circuit_state, 'CLOSED');
+  });
+
+  it('prevents duplicate notifications from concurrent recurring schedule ticks', async () => {
+    const { app, db, orchestrator } = await createTestApp();
+    const pastDue = new Date(Date.now() - 5000).toISOString();
+
+    db.insertRecurringSchedule({
+      id: 'sch_dedupe_test',
+      tenant_id: 'ten_default_pingu',
+      name: 'Dedupe Cron',
+      cron_expression: '* * * * *',
+      timezone: 'UTC',
+      policy_id: 'pol_payment_alert',
+      template_id: null,
+      recipient: { phone_whatsapp: '+919876543210' },
+      payload: { variables: {} },
+      next_run_at: pastDue,
+      status: 'ACTIVE',
+      created_at: pastDue,
+    });
+
+    await Promise.all([orchestrator.tickScheduler(), orchestrator.tickScheduler()]);
+
+    const jobsRes = await app.inject({ method: 'GET', url: '/v1/notifications' });
+    const spawned = (jobsRes.json().items as Array<{ recurring_schedule_id: string | null }>).filter(
+      (j) => j.recurring_schedule_id === 'sch_dedupe_test'
+    );
+    assert.equal(spawned.length, 1);
+  });
+
+  it('rejects default dev key when NODE_ENV=production', async () => {
+    const { rawInject } = await createTestApp();
+    const prevEnv = process.env['NODE_ENV'];
+    process.env['NODE_ENV'] = 'production';
+    try {
+      const res = await rawInject({
+        method: 'GET',
+        url: '/v1/notifications',
+        headers: { authorization: 'Bearer pingu_dev_key' },
+      });
+      assert.equal(res.statusCode, 401);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env['NODE_ENV'];
+      } else {
+        process.env['NODE_ENV'] = prevEnv;
+      }
     }
   });
 });

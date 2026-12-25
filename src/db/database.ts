@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ApiKeyRecord,
+  ApiKeyRole,
   Channel,
   CircuitState,
   DeliveryAttempt,
@@ -255,6 +257,66 @@ export class PinguDatabase {
         throw err;
       }
     }
+
+    if (!applied.has(2)) {
+      this.db.exec('BEGIN');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS api_keys (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            key_prefix TEXT NOT NULL,
+            key_hash TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL DEFAULT 'ADMIN',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            last_used_at TEXT,
+            expires_at TEXT,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id, is_active);
+        `);
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(2, 'api_keys_and_rbac', new Date().toISOString());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    if (!applied.has(3)) {
+      const cols = new Set(
+        (
+          this.db.prepare('PRAGMA table_info(notification_jobs)').all() as Array<{ name: string }>
+        ).map((c) => c.name)
+      );
+      this.db.exec('BEGIN');
+      try {
+        if (!cols.has('lease_owner')) {
+          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN lease_owner TEXT;');
+        }
+        if (!cols.has('lease_expires_at')) {
+          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN lease_expires_at TEXT;');
+        }
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS idx_jobs_lease ON notification_jobs(status, lease_expires_at);'
+        );
+        this.db.exec(
+          `CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_unique_step
+           ON delivery_attempts(job_id, step_order, attempt_number);`
+        );
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(3, 'persistent_leases_and_attempt_dedupe', new Date().toISOString());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   private seedDefaults(): void {
@@ -262,19 +324,37 @@ export class PinguDatabase {
       .prepare('SELECT id FROM tenants WHERE id = ?')
       .get(DEFAULT_TENANT_ID) as { id: string } | undefined;
 
+    if (!existing) {
+      const now = new Date().toISOString();
+      const apiKeyHash = crypto.createHash('sha256').update('pingu_dev_key').digest('hex');
+
+      this.db
+        .prepare(
+          `INSERT INTO tenants (id, name, api_key_hash, webhook_url, webhook_secret, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(DEFAULT_TENANT_ID, 'PINGU Demo Organization', apiKeyHash, null, 'pingu_whsec_demo', now);
+    }
+
+    const existingKey = this.db
+      .prepare('SELECT id FROM api_keys WHERE tenant_id = ? LIMIT 1')
+      .get(DEFAULT_TENANT_ID) as { id: string } | undefined;
+    if (!existingKey) {
+      const now = new Date().toISOString();
+      const devHash = crypto.createHash('sha256').update('pingu_dev_key').digest('hex');
+      this.db
+        .prepare(
+          `INSERT INTO api_keys (id, tenant_id, name, key_prefix, key_hash, role, is_active, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
+        )
+        .run('key_default_dev', DEFAULT_TENANT_ID, 'Default Dev Admin Key', 'pingu_de', devHash, 'ADMIN', now);
+    }
+
     if (existing) {
       return;
     }
 
     const now = new Date().toISOString();
-    const apiKeyHash = crypto.createHash('sha256').update('pingu_dev_key').digest('hex');
-
-    this.db
-      .prepare(
-        `INSERT INTO tenants (id, name, api_key_hash, webhook_url, webhook_secret, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(DEFAULT_TENANT_ID, 'PINGU Demo Organization', apiKeyHash, null, 'pingu_whsec_demo', now);
 
     const providers: Array<[string, Channel, string]> = [
       ['prv_meta_wa', 'whatsapp', 'meta_wa'],
@@ -662,6 +742,7 @@ export class PinguDatabase {
   }
 
   public listJobs(filters?: {
+    tenantId?: string;
     status?: JobStatus;
     channel?: Channel;
     limit?: number;
@@ -669,6 +750,10 @@ export class PinguDatabase {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
+    if (filters?.tenantId) {
+      clauses.push('tenant_id = ?');
+      params.push(filters.tenantId);
+    }
     if (filters?.status) {
       clauses.push('status = ?');
       params.push(filters.status);
@@ -695,9 +780,9 @@ export class PinguDatabase {
           id, tenant_id, idempotency_key, policy_id, template_id, recurring_schedule_id,
           recipient_json, payload_json, metadata_json, status, current_step_index,
           current_retry, delivered_channel, failure_reason, last_error,
-          scheduled_at, next_retry_at, ack_deadline_at, expires_at,
-          completed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          scheduled_at, next_retry_at, ack_deadline_at, lease_owner, lease_expires_at,
+          expires_at, completed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         job.id,
@@ -718,6 +803,8 @@ export class PinguDatabase {
         job.scheduled_at,
         job.next_retry_at,
         job.ack_deadline_at,
+        job.lease_owner,
+        job.lease_expires_at,
         job.expires_at,
         job.completed_at,
         job.created_at,
@@ -739,6 +826,8 @@ export class PinguDatabase {
         | 'scheduled_at'
         | 'next_retry_at'
         | 'ack_deadline_at'
+        | 'lease_owner'
+        | 'lease_expires_at'
         | 'completed_at'
       >
     >
@@ -808,15 +897,100 @@ export class PinguDatabase {
     return rows.map((r) => this.mapJob(r));
   }
 
-  public findRecoverableJobs(): NotificationJob[] {
+  public findRecoverableJobs(nowIso: string = new Date().toISOString()): NotificationJob[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM notification_jobs
-         WHERE status IN ('QUEUED', 'DISPATCHING', 'RETRY_WAIT', 'AWAITING_ACK')
+         WHERE status IN ('QUEUED', 'RETRY_WAIT', 'AWAITING_ACK')
+            OR (status = 'DISPATCHING' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
+            OR (status = 'SCHEDULED' AND expires_at IS NOT NULL AND expires_at <= ?)
          ORDER BY created_at ASC`
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(nowIso, nowIso) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapJob(r));
+  }
+
+  /**
+   * Acquires an atomic processing lease for a job so two concurrent workers
+   * cannot process the same job simultaneously.
+   */
+  public claimJobLease(
+    jobId: string,
+    workerId: string,
+    leaseDurationMs: number = 30_000,
+    nowMs: number = Date.now()
+  ): boolean {
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + leaseDurationMs).toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE notification_jobs
+           SET lease_owner = ?, lease_expires_at = ?, updated_at = ?
+           WHERE id = ?
+             AND (lease_owner IS NULL OR lease_owner = ? OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+        )
+        .run(workerId, expiresIso, nowIso, jobId, workerId, nowIso);
+      this.db.exec('COMMIT');
+      return Number(res.changes) > 0;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public releaseJobLease(jobId: string, workerId: string): void {
+    this.db
+      .prepare(
+        `UPDATE notification_jobs
+         SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE id = ? AND lease_owner = ?`
+      )
+      .run(new Date().toISOString(), jobId, workerId);
+  }
+
+  /**
+   * Atomically claims and advances due recurring schedules so concurrent
+   * scheduler ticks never spawn duplicate jobs for the same cron window.
+   */
+  public claimDueRecurringSchedules(
+    nowIso: string,
+    computeNextRunIso: (sched: RecurringSchedule) => string
+  ): Array<{ schedule: RecurringSchedule; slotRunAt: string }> {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const due = this.db
+        .prepare(
+          `SELECT * FROM recurring_schedules
+           WHERE status = 'ACTIVE' AND next_run_at <= ?
+           ORDER BY next_run_at ASC`
+        )
+        .all(nowIso) as Array<Record<string, unknown>>;
+
+      const claimed: Array<{ schedule: RecurringSchedule; slotRunAt: string }> = [];
+      const updateStmt = this.db.prepare(
+        `UPDATE recurring_schedules
+         SET next_run_at = ?
+         WHERE id = ? AND status = 'ACTIVE' AND next_run_at = ?`
+      );
+
+      for (const row of due) {
+        const sched = this.mapSchedule(row);
+        const slotRunAt = sched.next_run_at;
+        const nextIso = computeNextRunIso(sched);
+        const res = updateStmt.run(nextIso, sched.id, slotRunAt);
+        if (Number(res.changes) > 0) {
+          claimed.push({ schedule: { ...sched, next_run_at: nextIso }, slotRunAt });
+        }
+      }
+
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public getLatestAwaitingAttempt(jobId: string): DeliveryAttempt | undefined {
@@ -1029,6 +1203,7 @@ export class PinguDatabase {
   }
 
   public queryLogs(filters?: {
+    tenantId?: string;
     event_type?: string;
     channel?: Channel;
     job_id?: string;
@@ -1037,16 +1212,20 @@ export class PinguDatabase {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
+    if (filters?.tenantId) {
+      clauses.push('j.tenant_id = ?');
+      params.push(filters.tenantId);
+    }
     if (filters?.event_type) {
-      clauses.push('event_type = ?');
+      clauses.push('l.event_type = ?');
       params.push(filters.event_type);
     }
     if (filters?.channel) {
-      clauses.push('channel = ?');
+      clauses.push('l.channel = ?');
       params.push(filters.channel);
     }
     if (filters?.job_id) {
-      clauses.push('job_id = ?');
+      clauses.push('l.job_id = ?');
       params.push(filters.job_id);
     }
 
@@ -1055,7 +1234,12 @@ export class PinguDatabase {
     params.push(limit);
 
     const rows = this.db
-      .prepare(`SELECT * FROM delivery_logs ${where} ORDER BY id DESC LIMIT ?`)
+      .prepare(
+        `SELECT l.* FROM delivery_logs l
+         JOIN notification_jobs j ON j.id = l.job_id
+         ${where}
+         ORDER BY l.id DESC LIMIT ?`
+      )
       .all(...params) as Array<{
       id: number;
       job_id: string;
@@ -1141,10 +1325,10 @@ export class PinguDatabase {
     this.db.prepare(`UPDATE recurring_schedules SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   }
 
-  public getAnalyticsSummary() {
+  public getAnalyticsSummary(tenantId: string = DEFAULT_TENANT_ID) {
     const statusRows = this.db
-      .prepare('SELECT status, COUNT(*) as count FROM notification_jobs GROUP BY status')
-      .all() as Array<{ status: JobStatus; count: number }>;
+      .prepare('SELECT status, COUNT(*) as count FROM notification_jobs WHERE tenant_id = ? GROUP BY status')
+      .all(tenantId) as Array<{ status: JobStatus; count: number }>;
 
     const byStatus: Record<string, number> = {};
     let totalJobs = 0;
@@ -1157,10 +1341,10 @@ export class PinguDatabase {
       .prepare(
         `SELECT delivered_channel, COUNT(*) as count
          FROM notification_jobs
-         WHERE status = 'DELIVERED' AND delivered_channel IS NOT NULL
+         WHERE tenant_id = ? AND status = 'DELIVERED' AND delivered_channel IS NOT NULL
          GROUP BY delivered_channel`
       )
-      .all() as Array<{ delivered_channel: Channel; count: number }>;
+      .all(tenantId) as Array<{ delivered_channel: Channel; count: number }>;
 
     const deliveredByChannel: Record<Channel, number> = {
       whatsapp: 0,
@@ -1176,9 +1360,9 @@ export class PinguDatabase {
         .prepare(
           `SELECT COUNT(*) as count
            FROM notification_jobs
-           WHERE status = 'DELIVERED' AND current_step_index > 0`
+           WHERE tenant_id = ? AND status = 'DELIVERED' AND current_step_index > 0`
         )
-        .get() as { count: number }
+        .get(tenantId) as { count: number }
     ).count;
 
     const deliveredCount = byStatus['DELIVERED'] ?? 0;
@@ -1201,6 +1385,147 @@ export class PinguDatabase {
     };
   }
 
+  public createTenantWithKey(input: { name: string; role?: ApiKeyRole }): {
+    tenant_id: string;
+    api_key: string;
+    record: ApiKeyRecord;
+  } {
+    const tenantId = `ten_${crypto.randomBytes(6).toString('hex')}`;
+    const rawKey = `pingu_${crypto.randomBytes(18).toString('hex')}`;
+    const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO tenants (id, name, api_key_hash, webhook_url, webhook_secret, created_at)
+         VALUES (?, ?, ?, NULL, ?, ?)`
+      )
+      .run(tenantId, input.name, hash, `whsec_${crypto.randomBytes(12).toString('hex')}`, now);
+
+    const created = this.createApiKey({
+      tenant_id: tenantId,
+      name: `${input.name} Primary Key`,
+      role: input.role ?? 'ADMIN',
+      rawKeyOverride: rawKey,
+    });
+
+    return { tenant_id: tenantId, api_key: created.api_key, record: created.record };
+  }
+
+  public updateTenantWebhook(tenantId: string, webhookUrl: string | null): void {
+    this.db.prepare('UPDATE tenants SET webhook_url = ? WHERE id = ?').run(webhookUrl, tenantId);
+  }
+
+  public verifyApiKey(rawKey: string): { tenantId: string; apiKeyId: string; role: ApiKeyRole } | null {
+    const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
+    const row = this.db
+      .prepare(
+        `SELECT id, tenant_id, role, is_active, expires_at
+         FROM api_keys
+         WHERE key_hash = ?`
+      )
+      .get(hash) as
+      | {
+          id: string;
+          tenant_id: string;
+          role: ApiKeyRole;
+          is_active: number;
+          expires_at: string | null;
+        }
+      | undefined;
+
+    if (!row || !row.is_active) return null;
+    if (
+      row.id === 'key_default_dev' &&
+      process.env['NODE_ENV'] === 'production' &&
+      process.env['PINGU_ALLOW_DEV_KEY'] !== 'true'
+    ) {
+      return null;
+    }
+    if (row.expires_at && Date.now() >= new Date(row.expires_at).getTime()) {
+      return null;
+    }
+
+    this.db
+      .prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), row.id);
+
+    return { tenantId: row.tenant_id, apiKeyId: row.id, role: row.role };
+  }
+
+  public listApiKeys(tenantId: string): ApiKeyRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, tenant_id, name, key_prefix, role, is_active, last_used_at, expires_at, created_at, revoked_at
+         FROM api_keys
+         WHERE tenant_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(tenantId) as Array<{
+      id: string;
+      tenant_id: string;
+      name: string;
+      key_prefix: string;
+      role: ApiKeyRole;
+      is_active: number;
+      last_used_at: string | null;
+      expires_at: string | null;
+      created_at: string;
+      revoked_at: string | null;
+    }>;
+    return rows.map((r) => ({ ...r, is_active: Boolean(r.is_active) }));
+  }
+
+  public createApiKey(input: {
+    tenant_id: string;
+    name: string;
+    role: ApiKeyRole;
+    expires_at?: string | null;
+    rawKeyOverride?: string;
+  }): { api_key: string; record: ApiKeyRecord } {
+    const id = `key_${crypto.randomBytes(6).toString('hex')}`;
+    const rawKey = input.rawKeyOverride ?? `pingu_${crypto.randomBytes(18).toString('hex')}`;
+    const prefix = rawKey.slice(0, 10);
+    const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO api_keys (id, tenant_id, name, key_prefix, key_hash, role, is_active, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      )
+      .run(id, input.tenant_id, input.name, prefix, hash, input.role, input.expires_at ?? null, now);
+
+    const record = this.listApiKeys(input.tenant_id).find((k) => k.id === id)!;
+    return { api_key: rawKey, record };
+  }
+
+  public revokeApiKey(tenantId: string, keyId: string): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE api_keys
+         SET is_active = 0, revoked_at = ?
+         WHERE id = ? AND tenant_id = ? AND is_active = 1`
+      )
+      .run(new Date().toISOString(), keyId, tenantId);
+    return Number(res.changes) > 0;
+  }
+
+  public rotateApiKey(
+    tenantId: string,
+    keyId: string
+  ): { api_key: string; record: ApiKeyRecord } | null {
+    const existing = this.listApiKeys(tenantId).find((k) => k.id === keyId);
+    if (!existing) return null;
+    this.revokeApiKey(tenantId, keyId);
+    return this.createApiKey({
+      tenant_id: tenantId,
+      name: existing.name,
+      role: existing.role,
+      expires_at: existing.expires_at,
+    });
+  }
+
   private mapJob(r: Record<string, unknown>): NotificationJob {
     return {
       id: r['id'] as string,
@@ -1221,6 +1546,8 @@ export class PinguDatabase {
       scheduled_at: r['scheduled_at'] as string,
       next_retry_at: (r['next_retry_at'] as string | null) ?? null,
       ack_deadline_at: (r['ack_deadline_at'] as string | null) ?? null,
+      lease_owner: (r['lease_owner'] as string | null) ?? null,
+      lease_expires_at: (r['lease_expires_at'] as string | null) ?? null,
       expires_at: (r['expires_at'] as string | null) ?? null,
       completed_at: (r['completed_at'] as string | null) ?? null,
       created_at: r['created_at'] as string,

@@ -9,7 +9,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
 - **Runtime & Language**: Node.js (`v26+`) running native TypeScript (`--experimental-strip-types`). Keep `verbatimModuleSyntax: true`, explicit `.ts` extensions on relative imports, and avoid TypeScript `enum` or constructor parameter properties.
 - **Backend API**: Fastify v5 (`src/api/server.ts`, entrypoint `src/server.ts`) with `@fastify/cors` and `@fastify/static` (serves `dist/web` when built).
 - **Persistence**: Built-in `node:sqlite` (`DatabaseSync` in WAL mode with foreign keys enabled) via `PinguDatabase` (`src/db/database.ts`). Using `node:sqlite` avoids native C++ `node-gyp` dependencies while preserving the relational schema documented in `docs/DATABASE_SCHEMA.md`.
-  - Additive versioned migrations (`schema_migrations`) extend `notification_jobs` with `next_retry_at`, `ack_deadline_at`, `last_error`, and `updated_at`, and add `provider_health` and `webhook_events` tables safely without destroying existing data.
+  - Additive versioned migrations (`schema_migrations`) extend `notification_jobs` with `next_retry_at`, `ack_deadline_at`, `last_error`, `lease_owner`, `lease_expires_at`, and `updated_at`, add `provider_health`, `webhook_events`, and `api_keys` tables, and enforce `UNIQUE(job_id, step_order, attempt_number)` on `delivery_attempts` safely without destroying existing data.
   - Default runtime DB: `data/pingu.db` (configurable via `PINGU_DB_PATH`).
   - Tests use `:memory:` (or temp SQLite files for restart-recovery tests).
 - **Frontend Dashboard**: React 19 + Vite 6 (`web/src/App.tsx`, `web/src/api.ts`, `web/vite.config.ts`). In development (`vite`), `/v1` and `/health` proxy to `http://localhost:3000`.
@@ -18,13 +18,18 @@ This file preserves architectural decisions, conventions, engine behavior, and o
 
 ## 2. Engine Behavior & Conventions (`src/engine/`, `src/adapters/`)
 
-- **Per-Job Concurrency Guard & Startup Recovery**: `NotificationOrchestrator` (`src/engine/orchestrator.ts`) serializes every state transition per `jobId` via `withJobLock` and uses atomic SQLite claiming (`claimDueJobs`) so scheduler ticks, retry timers, ACK timeouts, and inbound webhooks never race or double-send. On `start()`, `recoverPendingJobs()` re-arms timers and re-queues `QUEUED`, `DISPATCHING`, `RETRY_WAIT`, and `AWAITING_ACK` jobs using persisted `next_retry_at` and `ack_deadline_at` deadlines.
+- **Per-Job Concurrency Guard, Leases & Startup Recovery**: `NotificationOrchestrator` (`src/engine/orchestrator.ts`) serializes every state transition per `jobId` via `withJobLease` (in-process lock + SQLite `claimJobLease` / `releaseJobLease` with `lease_expires_at`), uses atomic `claimDueJobs` and `claimDueRecurringSchedules` (`cron:<scheduleId>:<slotRunAt>` idempotency), and runs `recoverPendingJobs()` on `start()` to resume `QUEUED`, `DISPATCHING` (with expired lease), `RETRY_WAIT`, `AWAITING_ACK`, and expired `SCHEDULED` jobs.
 - **Failure Taxonomy & Uncertain Outcomes**:
   - `TRANSIENT` / `RATE_LIMITED`: Retried on the same channel using jittered exponential backoff (`base_delay_sec`, `max_backoff_sec`) up to `max_retries`, then falls back.
   - `PERMANENT_RECIPIENT` / `PERMANENT_CONTENT`: Skips remaining retries and immediately advances to the next fallback channel.
   - `PROVIDER_OUTAGE`: Triggered when `ProviderCircuitBreaker.isOpen()` is `true`; bypasses the channel with a `SKIPPED` (`CIRCUIT_OPEN`) attempt.
   - `UNKNOWN`: Pauses the job in `RECONCILIATION_REQUIRED` (`attempt.status = 'UNKNOWN'`) instead of risking duplicate delivery; resolvable via `POST /v1/notifications/:id/reconcile`.
 - **Persistent Circuit Breaker (`src/engine/circuitBreaker.ts`)**: Persists `CLOSED`/`OPEN`/`HALF_OPEN` state, `consecutive_failures`, `opened_at`, `outcomes`, and `simulation_mode` to `provider_health` in SQLite so state survives restarts. Defaults `failureThresholdCount = 5`, `errorRateThreshold = 0.6`, `windowSize = 10`, `cooldownMs = 30_000`. Only infrastructure failures (`TRANSIENT`, `PROVIDER_OUTAGE`, `RATE_LIMITED`) count toward tripping the breaker.
+- **Security (`src/api/security.ts`, `src/api/server.ts`)**:
+  - All `/v1/*` routes (except `/v1/webhooks/inbound/:provider`) require `Authorization: Bearer <API_KEY>` (or `X-API-Key`) validated against SHA-256 `api_keys.key_hash` with `ADMIN`, `DEVELOPER`, and `VIEWER` RBAC roles and strict tenant isolation (`request.auth.tenantId`).
+  - Default seeded dev key: `pingu_dev_key` (`ADMIN`, `ten_default_pingu`, rejected in `NODE_ENV=production` unless `PINGU_ALLOW_DEV_KEY=true`); frontend `web/src/api.ts` sends `localStorage.getItem('pingu_api_key') || 'pingu_dev_key'`.
+  - Per-tenant sliding-window rate limiter (`TenantRateLimiter`, default `120` req/min via `PINGU_RATE_LIMIT_MAX`) and `256 KB` Fastify `bodyLimit`.
+  - Inbound webhooks support `crypto.timingSafeEqual` HMAC-SHA256 verification (`X-PINGU-Webhook-Signature` / `X-Hub-Signature-256`) and `±300s` replay timestamp checks (`X-PINGU-Timestamp`) when `PINGU_WEBHOOK_SECRET(_<PROVIDER>)` or a signature header is present.
 - **Duplicate Webhook Protection**: Inbound webhooks are deduplicated via `webhook_events` (`UNIQUE(provider_name, external_event_id)`).
 - **Simulation & Fault-Injection Hooks (`src/adapters/channelAdapters.ts`)**:
   - Provider simulation modes via `POST /v1/providers/:providerId/simulate`: `NORMAL`, `TRANSIENT_ERROR`, `PROVIDER_OUTAGE`, `PERMANENT_ERROR`, `ASYNC_TIMEOUT`.
