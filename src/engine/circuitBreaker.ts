@@ -1,14 +1,13 @@
-import type { CircuitState, ProviderConfig, ProviderHealthStatus, SimulationMode } from '../types.ts';
-
-interface BreakerRecord {
-  state: CircuitState;
-  consecutiveFailures: number;
-  openedAtMs: number | null;
-  outcomes: boolean[]; // true = success, false = failure
-  simulationMode: SimulationMode;
-}
+import type { PinguDatabase } from '../db/database.ts';
+import type {
+  ProviderConfig,
+  ProviderHealthRecord,
+  ProviderHealthStatus,
+  SimulationMode,
+} from '../types.ts';
 
 export interface CircuitBreakerOptions {
+  db?: PinguDatabase;
   failureThresholdCount?: number;
   errorRateThreshold?: number;
   windowSize?: number;
@@ -16,42 +15,65 @@ export interface CircuitBreakerOptions {
 }
 
 export class ProviderCircuitBreaker {
-  private readonly records = new Map<string, BreakerRecord>();
+  private readonly db?: PinguDatabase;
+  private readonly records = new Map<string, ProviderHealthRecord>();
   private readonly failureThresholdCount: number;
   private readonly errorRateThreshold: number;
   private readonly windowSize: number;
   private readonly cooldownMs: number;
 
   constructor(options: CircuitBreakerOptions = {}) {
+    this.db = options.db;
     this.failureThresholdCount = options.failureThresholdCount ?? 5;
     this.errorRateThreshold = options.errorRateThreshold ?? 0.6;
     this.windowSize = options.windowSize ?? 10;
     this.cooldownMs = options.cooldownMs ?? 30_000;
   }
 
-  private getOrCreate(providerConfigId: string): BreakerRecord {
+  private getOrCreate(providerConfigId: string): ProviderHealthRecord {
     let rec = this.records.get(providerConfigId);
-    if (!rec) {
-      rec = {
-        state: 'CLOSED',
-        consecutiveFailures: 0,
-        openedAtMs: null,
-        outcomes: [],
-        simulationMode: 'NORMAL',
-      };
-      this.records.set(providerConfigId, rec);
+    if (rec) return rec;
+
+    if (this.db) {
+      const persisted = this.db.getProviderHealth(providerConfigId);
+      if (persisted) {
+        this.records.set(providerConfigId, persisted);
+        return persisted;
+      }
     }
+
+    rec = {
+      provider_config_id: providerConfigId,
+      circuit_state: 'CLOSED',
+      simulation_mode: 'NORMAL',
+      consecutive_failures: 0,
+      outcomes: [],
+      opened_at: null,
+      last_success_at: null,
+      last_error_at: null,
+      updated_at: new Date().toISOString(),
+    };
+    this.records.set(providerConfigId, rec);
     return rec;
+  }
+
+  private persist(rec: ProviderHealthRecord): void {
+    rec.updated_at = new Date().toISOString();
+    if (this.db) {
+      this.db.upsertProviderHealth(rec);
+    }
   }
 
   public isOpen(providerConfigId: string, nowMs: number = Date.now()): boolean {
     const rec = this.getOrCreate(providerConfigId);
-    if (rec.simulationMode === 'PROVIDER_OUTAGE') {
+    if (rec.simulation_mode === 'PROVIDER_OUTAGE') {
       return true;
     }
-    if (rec.state === 'OPEN') {
-      if (rec.openedAtMs !== null && nowMs - rec.openedAtMs >= this.cooldownMs) {
-        rec.state = 'HALF_OPEN';
+    if (rec.circuit_state === 'OPEN') {
+      const openedAtMs = rec.opened_at ? new Date(rec.opened_at).getTime() : null;
+      if (openedAtMs !== null && nowMs - openedAtMs >= this.cooldownMs) {
+        rec.circuit_state = 'HALF_OPEN';
+        this.persist(rec);
         return false;
       }
       return true;
@@ -59,24 +81,29 @@ export class ProviderCircuitBreaker {
     return false;
   }
 
-  public recordSuccess(providerConfigId: string): void {
+  public recordSuccess(providerConfigId: string, nowMs: number = Date.now()): void {
     const rec = this.getOrCreate(providerConfigId);
-    rec.consecutiveFailures = 0;
-    rec.state = 'CLOSED';
-    rec.openedAtMs = null;
+    rec.consecutive_failures = 0;
+    rec.circuit_state = 'CLOSED';
+    rec.opened_at = null;
+    rec.last_success_at = new Date(nowMs).toISOString();
     rec.outcomes.push(true);
     if (rec.outcomes.length > this.windowSize) {
       rec.outcomes.shift();
     }
+    this.persist(rec);
   }
 
-  public recordFailure(providerConfigId: string, isInfraFailure: boolean, nowMs: number = Date.now()): void {
-    // Only infrastructure/transient/provider failures should trip the provider circuit breaker,
-    // never recipient mistakes like invalid email/phone.
+  public recordFailure(
+    providerConfigId: string,
+    isInfraFailure: boolean,
+    nowMs: number = Date.now()
+  ): void {
     if (!isInfraFailure) return;
 
     const rec = this.getOrCreate(providerConfigId);
-    rec.consecutiveFailures += 1;
+    rec.consecutive_failures += 1;
+    rec.last_error_at = new Date(nowMs).toISOString();
     rec.outcomes.push(false);
     if (rec.outcomes.length > this.windowSize) {
       rec.outcomes.shift();
@@ -86,55 +113,63 @@ export class ProviderCircuitBreaker {
     const errorRate = rec.outcomes.length > 0 ? failuresInWindow / rec.outcomes.length : 0;
 
     if (
-      rec.state === 'HALF_OPEN' ||
-      rec.consecutiveFailures >= this.failureThresholdCount ||
+      rec.circuit_state === 'HALF_OPEN' ||
+      rec.consecutive_failures >= this.failureThresholdCount ||
       (rec.outcomes.length >= this.windowSize && errorRate >= this.errorRateThreshold)
     ) {
-      rec.state = 'OPEN';
-      rec.openedAtMs = nowMs;
+      rec.circuit_state = 'OPEN';
+      rec.opened_at = new Date(nowMs).toISOString();
     }
+    this.persist(rec);
   }
 
   public setSimulationMode(providerConfigId: string, mode: SimulationMode): void {
     const rec = this.getOrCreate(providerConfigId);
-    rec.simulationMode = mode;
+    rec.simulation_mode = mode;
     if (mode === 'NORMAL') {
-      rec.state = 'CLOSED';
-      rec.consecutiveFailures = 0;
-      rec.openedAtMs = null;
+      rec.circuit_state = 'CLOSED';
+      rec.consecutive_failures = 0;
+      rec.opened_at = null;
       rec.outcomes = [];
     } else if (mode === 'PROVIDER_OUTAGE') {
-      rec.state = 'OPEN';
-      rec.openedAtMs = Date.now();
+      rec.circuit_state = 'OPEN';
+      rec.opened_at = new Date().toISOString();
     }
+    this.persist(rec);
   }
 
   public getSimulationMode(providerConfigId: string): SimulationMode {
-    return this.getOrCreate(providerConfigId).simulationMode;
+    return this.getOrCreate(providerConfigId).simulation_mode;
   }
 
-  public getHealthStatuses(providers: ProviderConfig[], nowMs: number = Date.now()): ProviderHealthStatus[] {
+  public getHealthStatuses(
+    providers: ProviderConfig[],
+    nowMs: number = Date.now()
+  ): ProviderHealthStatus[] {
     return providers.map((p) => {
       const rec = this.getOrCreate(p.id);
-      // Evaluate half-open transition on read
       this.isOpen(p.id, nowMs);
 
       const failures = rec.outcomes.filter((ok) => !ok).length;
-      const errorRate = rec.outcomes.length > 0 ? Number((failures / rec.outcomes.length).toFixed(2)) : 0;
+      const errorRate =
+        rec.outcomes.length > 0 ? Number((failures / rec.outcomes.length).toFixed(2)) : 0;
+      const openedAtMs = rec.opened_at ? new Date(rec.opened_at).getTime() : null;
 
       return {
         provider_config_id: p.id,
         provider_name: p.provider_name,
         channel: p.channel,
-        circuit_state: rec.simulationMode === 'PROVIDER_OUTAGE' ? 'OPEN' : rec.state,
-        simulation_mode: rec.simulationMode,
-        consecutive_failures: rec.consecutiveFailures,
+        circuit_state: rec.simulation_mode === 'PROVIDER_OUTAGE' ? 'OPEN' : rec.circuit_state,
+        simulation_mode: rec.simulation_mode,
+        consecutive_failures: rec.consecutive_failures,
         recent_error_rate: errorRate,
         recent_sample_count: rec.outcomes.length,
         opened_until:
-          rec.state === 'OPEN' && rec.openedAtMs !== null
-            ? new Date(rec.openedAtMs + this.cooldownMs).toISOString()
+          rec.circuit_state === 'OPEN' && openedAtMs !== null
+            ? new Date(openedAtMs + this.cooldownMs).toISOString()
             : null,
+        last_success_at: rec.last_success_at,
+        last_error_at: rec.last_error_at,
       };
     });
   }

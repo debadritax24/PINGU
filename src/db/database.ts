@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   Channel,
+  CircuitState,
   DeliveryAttempt,
   DeliveryLog,
   FallbackPolicy,
@@ -14,8 +15,10 @@ import type {
   NotificationTemplate,
   PolicyPriority,
   ProviderConfig,
+  ProviderHealthRecord,
   RecipientInfo,
   RecurringSchedule,
+  SimulationMode,
 } from '../types.ts';
 
 export const DEFAULT_TENANT_ID = 'ten_default_pingu';
@@ -174,7 +177,84 @@ export class PinguDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_logs_occurred
         ON delivery_logs(occurred_at DESC);
+
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_health (
+        provider_config_id TEXT PRIMARY KEY REFERENCES provider_configs(id) ON DELETE CASCADE,
+        circuit_state TEXT NOT NULL DEFAULT 'CLOSED',
+        simulation_mode TEXT NOT NULL DEFAULT 'NORMAL',
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        outcomes_json TEXT NOT NULL DEFAULT '[]',
+        opened_at TEXT,
+        last_success_at TEXT,
+        last_error_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS webhook_events (
+        id TEXT PRIMARY KEY,
+        provider_name TEXT NOT NULL,
+        external_event_id TEXT NOT NULL,
+        provider_msg_id TEXT,
+        payload_hash TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        UNIQUE(provider_name, external_event_id)
+      );
     `);
+
+    this.applyAdditiveMigrations();
+  }
+
+  private applyAdditiveMigrations(): void {
+    const applied = new Set(
+      (
+        this.db.prepare('SELECT version FROM schema_migrations').all() as Array<{
+          version: number;
+        }>
+      ).map((r) => r.version)
+    );
+
+    if (!applied.has(1)) {
+      const cols = new Set(
+        (
+          this.db.prepare('PRAGMA table_info(notification_jobs)').all() as Array<{ name: string }>
+        ).map((c) => c.name)
+      );
+      this.db.exec('BEGIN');
+      try {
+        if (!cols.has('next_retry_at')) {
+          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN next_retry_at TEXT;');
+        }
+        if (!cols.has('ack_deadline_at')) {
+          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN ack_deadline_at TEXT;');
+        }
+        if (!cols.has('last_error')) {
+          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN last_error TEXT;');
+        }
+        if (!cols.has('updated_at')) {
+          this.db.exec("ALTER TABLE notification_jobs ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';");
+          this.db.exec("UPDATE notification_jobs SET updated_at = created_at WHERE updated_at = '';");
+        }
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS idx_jobs_retry ON notification_jobs(status, next_retry_at);'
+        );
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS idx_jobs_ack ON notification_jobs(status, ack_deadline_at);'
+        );
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(1, 'durable_deadlines_and_provider_health', new Date().toISOString());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   private seedDefaults(): void {
@@ -614,9 +694,10 @@ export class PinguDatabase {
         `INSERT INTO notification_jobs (
           id, tenant_id, idempotency_key, policy_id, template_id, recurring_schedule_id,
           recipient_json, payload_json, metadata_json, status, current_step_index,
-          current_retry, delivered_channel, failure_reason, scheduled_at, expires_at,
-          completed_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          current_retry, delivered_channel, failure_reason, last_error,
+          scheduled_at, next_retry_at, ack_deadline_at, expires_at,
+          completed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         job.id,
@@ -633,10 +714,14 @@ export class PinguDatabase {
         job.current_retry,
         job.delivered_channel,
         job.failure_reason,
+        job.last_error,
         job.scheduled_at,
+        job.next_retry_at,
+        job.ack_deadline_at,
         job.expires_at,
         job.completed_at,
-        job.created_at
+        job.created_at,
+        job.updated_at
       );
   }
 
@@ -650,34 +735,183 @@ export class PinguDatabase {
         | 'current_retry'
         | 'delivered_channel'
         | 'failure_reason'
+        | 'last_error'
         | 'scheduled_at'
+        | 'next_retry_at'
+        | 'ack_deadline_at'
         | 'completed_at'
       >
     >
   ): void {
-    const fields: string[] = [];
-    const values: Array<string | number | null> = [];
+    const fields: string[] = ['updated_at = ?'];
+    const values: Array<string | number | null> = [new Date().toISOString()];
     for (const [k, v] of Object.entries(patch)) {
       if (v !== undefined) {
         fields.push(`${k} = ?`);
         values.push(v as string | number | null);
       }
     }
-    if (fields.length === 0) return;
     values.push(jobId);
     this.db.prepare(`UPDATE notification_jobs SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   }
 
-  public findDueScheduledJobs(nowIso: string, limit: number = 25): NotificationJob[] {
+  /**
+   * Atomically claims due SCHEDULED or RETRY_WAIT jobs by transitioning them to QUEUED
+   * inside an IMMEDIATE SQLite transaction so concurrent pollers never double-claim.
+   */
+  public claimDueJobs(nowIso: string, limit: number = 25): NotificationJob[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const candidates = this.db
+        .prepare(
+          `SELECT id FROM notification_jobs
+           WHERE (status = 'SCHEDULED' AND scheduled_at <= ?)
+              OR (status = 'RETRY_WAIT' AND next_retry_at IS NOT NULL AND next_retry_at <= ?)
+           ORDER BY COALESCE(next_retry_at, scheduled_at) ASC
+           LIMIT ?`
+        )
+        .all(nowIso, nowIso, limit) as Array<{ id: string }>;
+
+      if (candidates.length === 0) {
+        this.db.exec('COMMIT');
+        return [];
+      }
+
+      const claimed: NotificationJob[] = [];
+      const updateStmt = this.db.prepare(
+        `UPDATE notification_jobs
+         SET status = 'QUEUED', next_retry_at = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('SCHEDULED', 'RETRY_WAIT')
+         RETURNING *`
+      );
+      for (const c of candidates) {
+        const row = updateStmt.get(nowIso, c.id) as Record<string, unknown> | undefined;
+        if (row) claimed.push(this.mapJob(row));
+      }
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public findExpiredAckJobs(nowIso: string, limit: number = 25): NotificationJob[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM notification_jobs
-         WHERE status = 'SCHEDULED' AND scheduled_at <= ?
-         ORDER BY scheduled_at ASC
+         WHERE status = 'AWAITING_ACK' AND ack_deadline_at IS NOT NULL AND ack_deadline_at <= ?
+         ORDER BY ack_deadline_at ASC
          LIMIT ?`
       )
       .all(nowIso, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapJob(r));
+  }
+
+  public findRecoverableJobs(): NotificationJob[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notification_jobs
+         WHERE status IN ('QUEUED', 'DISPATCHING', 'RETRY_WAIT', 'AWAITING_ACK')
+         ORDER BY created_at ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapJob(r));
+  }
+
+  public getLatestAwaitingAttempt(jobId: string): DeliveryAttempt | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM delivery_attempts
+         WHERE job_id = ? AND status IN ('AWAITING_ACK', 'UNKNOWN')
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+      .get(jobId) as DeliveryAttempt | undefined;
+  }
+
+  public getProviderHealth(providerConfigId: string): ProviderHealthRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM provider_health WHERE provider_config_id = ?')
+      .get(providerConfigId) as
+      | {
+          provider_config_id: string;
+          circuit_state: CircuitState;
+          simulation_mode: SimulationMode;
+          consecutive_failures: number;
+          outcomes_json: string;
+          opened_at: string | null;
+          last_success_at: string | null;
+          last_error_at: string | null;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      provider_config_id: row.provider_config_id,
+      circuit_state: row.circuit_state,
+      simulation_mode: row.simulation_mode,
+      consecutive_failures: row.consecutive_failures,
+      outcomes: JSON.parse(row.outcomes_json) as boolean[],
+      opened_at: row.opened_at,
+      last_success_at: row.last_success_at,
+      last_error_at: row.last_error_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  public upsertProviderHealth(rec: ProviderHealthRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO provider_health (
+          provider_config_id, circuit_state, simulation_mode, consecutive_failures,
+          outcomes_json, opened_at, last_success_at, last_error_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider_config_id) DO UPDATE SET
+          circuit_state = excluded.circuit_state,
+          simulation_mode = excluded.simulation_mode,
+          consecutive_failures = excluded.consecutive_failures,
+          outcomes_json = excluded.outcomes_json,
+          opened_at = excluded.opened_at,
+          last_success_at = excluded.last_success_at,
+          last_error_at = excluded.last_error_at,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        rec.provider_config_id,
+        rec.circuit_state,
+        rec.simulation_mode,
+        rec.consecutive_failures,
+        JSON.stringify(rec.outcomes),
+        rec.opened_at,
+        rec.last_success_at,
+        rec.last_error_at,
+        rec.updated_at
+      );
+  }
+
+  public recordWebhookEventIfNew(input: {
+    provider_name: string;
+    external_event_id: string;
+    provider_msg_id: string | null;
+    payload_hash: string;
+  }): boolean {
+    const id = `whk_${crypto.randomBytes(6).toString('hex')}`;
+    const res = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO webhook_events (
+          id, provider_name, external_event_id, provider_msg_id, payload_hash, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.provider_name,
+        input.external_event_id,
+        input.provider_msg_id,
+        input.payload_hash,
+        new Date().toISOString()
+      );
+    return Number(res.changes) > 0;
   }
 
   public insertAttempt(attempt: DeliveryAttempt): void {
@@ -983,10 +1217,14 @@ export class PinguDatabase {
       current_retry: r['current_retry'] as number,
       delivered_channel: (r['delivered_channel'] as Channel | null) ?? null,
       failure_reason: (r['failure_reason'] as string | null) ?? null,
+      last_error: (r['last_error'] as string | null) ?? null,
       scheduled_at: r['scheduled_at'] as string,
+      next_retry_at: (r['next_retry_at'] as string | null) ?? null,
+      ack_deadline_at: (r['ack_deadline_at'] as string | null) ?? null,
       expires_at: (r['expires_at'] as string | null) ?? null,
       completed_at: (r['completed_at'] as string | null) ?? null,
       created_at: r['created_at'] as string,
+      updated_at: (r['updated_at'] as string) || (r['created_at'] as string),
     };
   }
 

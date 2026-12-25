@@ -73,10 +73,61 @@ export class NotificationOrchestrator {
 
   public start(): void {
     this.stopped = false;
+    void this.recoverPendingJobs();
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
       void this.tickScheduler();
     }, this.pollIntervalMs);
+  }
+
+  public async recoverPendingJobs(): Promise<number> {
+    if (this.stopped) return 0;
+    const jobs = this.db.findRecoverableJobs();
+    const nowMs = Date.now();
+
+    for (const job of jobs) {
+      if (this.stopped) break;
+
+      if (job.status === 'QUEUED' || job.status === 'DISPATCHING') {
+        this.db.appendLog({
+          job_id: job.id,
+          event_type: 'RECOVERY_REQUEUED',
+          details: { previous_status: job.status },
+        });
+        this.scheduleTimer(`dispatch:${job.id}`, 5, () => this.processJobStep(job.id));
+        continue;
+      }
+
+      if (job.status === 'RETRY_WAIT') {
+        const dueMs = job.next_retry_at ? new Date(job.next_retry_at).getTime() : nowMs;
+        const delayMs = Math.max(1, dueMs - nowMs);
+        this.db.appendLog({
+          job_id: job.id,
+          event_type: 'RECOVERY_RETRY_ARMED',
+          details: { next_retry_at: job.next_retry_at, delay_ms: delayMs },
+        });
+        this.scheduleTimer(`retry:${job.id}`, delayMs, () => this.processJobStep(job.id));
+        continue;
+      }
+
+      if (job.status === 'AWAITING_ACK') {
+        const attempt = this.db.getLatestAwaitingAttempt(job.id);
+        if (!attempt) continue;
+        const dueMs = job.ack_deadline_at ? new Date(job.ack_deadline_at).getTime() : nowMs;
+        const delayMs = Math.max(1, dueMs - nowMs);
+        this.db.appendLog({
+          job_id: job.id,
+          attempt_id: attempt.id,
+          event_type: 'RECOVERY_ACK_ARMED',
+          details: { ack_deadline_at: job.ack_deadline_at, delay_ms: delayMs },
+        });
+        this.scheduleTimer(`ack:${attempt.id}`, delayMs, () =>
+          this.handleAckTimeout(job.id, attempt.id)
+        );
+      }
+    }
+
+    return jobs.length;
   }
 
   public async stop(): Promise<void> {
@@ -213,10 +264,14 @@ export class NotificationOrchestrator {
       current_retry: 0,
       delivered_channel: null,
       failure_reason: null,
+      last_error: null,
       scheduled_at: targetDate.toISOString(),
+      next_retry_at: null,
+      ack_deadline_at: null,
       expires_at: input.expires_at ? new Date(input.expires_at).toISOString() : null,
       completed_at: null,
       created_at: nowIso,
+      updated_at: nowIso,
     };
 
     this.db.insertJob(job);
@@ -262,7 +317,12 @@ export class NotificationOrchestrator {
       this.clearTimer(`dispatch:${job.id}`);
       this.clearTimer(`retry:${job.id}`);
       const nowIso = new Date().toISOString();
-      this.db.updateJobState(job.id, { status: 'CANCELED', completed_at: nowIso });
+      this.db.updateJobState(job.id, {
+        status: 'CANCELED',
+        next_retry_at: null,
+        ack_deadline_at: null,
+        completed_at: nowIso,
+      });
       this.db.appendLog({
         job_id: job.id,
         event_type: 'CANCELED',
@@ -336,20 +396,24 @@ export class NotificationOrchestrator {
       }
     }
 
-    // 2. Promote due one-off scheduled jobs
-    const dueJobs = this.db.findDueScheduledJobs(nowIso);
-    for (const job of dueJobs) {
-      await this.withJobLock(job.id, async () => {
-        const fresh = this.db.getJob(job.id);
-        if (!fresh || fresh.status !== 'SCHEDULED') return;
-        this.db.updateJobState(fresh.id, { status: 'QUEUED' });
-        this.db.appendLog({
-          job_id: fresh.id,
-          event_type: 'SCHEDULE_TRIGGERED',
-          details: { scheduled_at: fresh.scheduled_at },
-        });
+    // 2. Atomically claim due one-off scheduled and retry jobs
+    const claimedJobs = this.db.claimDueJobs(nowIso);
+    for (const job of claimedJobs) {
+      this.db.appendLog({
+        job_id: job.id,
+        event_type: 'SCHEDULE_TRIGGERED',
+        details: { scheduled_at: job.scheduled_at },
       });
       await this.processJobStep(job.id);
+    }
+
+    // 3. Process any durable ACK deadlines that expired while timers weren't active
+    const expiredAckJobs = this.db.findExpiredAckJobs(nowIso);
+    for (const job of expiredAckJobs) {
+      const attempt = this.db.getLatestAwaitingAttempt(job.id);
+      if (attempt) {
+        await this.handleAckTimeout(job.id, attempt.id);
+      }
     }
   }
 
@@ -363,7 +427,8 @@ export class NotificationOrchestrator {
         job.status === 'DELIVERED' ||
         job.status === 'FAILED' ||
         job.status === 'CANCELED' ||
-        job.status === 'EXPIRED'
+        job.status === 'EXPIRED' ||
+        job.status === 'RECONCILIATION_REQUIRED'
       ) {
         return;
       }
@@ -494,6 +559,9 @@ export class NotificationOrchestrator {
             current_step_index: stepIndex,
             current_retry: retryCount,
             delivered_channel: channel,
+            next_retry_at: null,
+            ack_deadline_at: null,
+            last_error: null,
             completed_at: nowIso,
           });
           this.db.appendLog({
@@ -537,11 +605,15 @@ export class NotificationOrchestrator {
             created_at: nowIso,
             updated_at: nowIso,
           };
+          const ackDelayMs = step.ack_timeout_sec * this.timeScaleMs;
+          const ackDeadlineIso = new Date(Date.now() + ackDelayMs).toISOString();
           this.db.insertAttempt(attempt);
           this.db.updateJobState(job.id, {
             status: 'AWAITING_ACK',
             current_step_index: stepIndex,
             current_retry: retryCount,
+            next_retry_at: null,
+            ack_deadline_at: ackDeadlineIso,
           });
           this.db.appendLog({
             job_id: job.id,
@@ -552,28 +624,76 @@ export class NotificationOrchestrator {
               provider: step.provider_name,
               provider_msg_id: result.providerMsgId,
               ack_timeout_sec: step.ack_timeout_sec,
+              ack_deadline_at: ackDeadlineIso,
             },
             occurred_at: nowIso,
           });
 
           this.scheduleTimer(
             `ack:${attemptId}`,
-            step.ack_timeout_sec * this.timeScaleMs,
+            ackDelayMs,
             () => this.handleAckTimeout(job.id, attemptId)
           );
           return;
         }
 
-        // 4. Error handling: classify & decide retry vs immediate fallback
+        // 4. Uncertain outcome -> pause for reconciliation instead of risking duplicate delivery
+        if (result.errorClass === 'UNKNOWN') {
+          const attempt: DeliveryAttempt = {
+            id: attemptId,
+            job_id: job.id,
+            step_order: step.step_order,
+            attempt_number: attemptNumber,
+            channel,
+            provider_config_id: step.provider_config_id,
+            provider_name: step.provider_name,
+            provider_msg_id: null,
+            status: 'UNKNOWN',
+            error_class: result.errorClass,
+            error_code: result.errorCode,
+            error_message: result.errorMessage,
+            latency_ms: result.latencyMs,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          this.db.insertAttempt(attempt);
+          this.db.updateJobState(job.id, {
+            status: 'RECONCILIATION_REQUIRED',
+            current_step_index: stepIndex,
+            current_retry: retryCount,
+            last_error: `${result.errorCode}: ${result.errorMessage}`,
+          });
+          this.db.appendLog({
+            job_id: job.id,
+            attempt_id: attemptId,
+            event_type: 'RECONCILIATION_REQUIRED',
+            channel,
+            details: {
+              error_code: result.errorCode,
+              error_message: result.errorMessage,
+            },
+            occurred_at: nowIso,
+          });
+          return;
+        }
+
+        // 5. Error handling: classify & decide retry vs immediate fallback
         const isInfraFailure =
-          result.errorClass === 'TRANSIENT' || result.errorClass === 'PROVIDER_OUTAGE';
+          result.errorClass === 'TRANSIENT' ||
+          result.errorClass === 'PROVIDER_OUTAGE' ||
+          result.errorClass === 'RATE_LIMITED';
         this.breaker.recordFailure(step.provider_config_id, isInfraFailure);
 
-        if (result.errorClass === 'TRANSIENT' && retryCount < step.max_retries) {
+        if (
+          (result.errorClass === 'TRANSIENT' || result.errorClass === 'RATE_LIMITED') &&
+          retryCount < step.max_retries
+        ) {
           const nextRetry = retryCount + 1;
           const capSec = Math.min(step.max_backoff_sec, step.base_delay_sec * Math.pow(2, nextRetry - 1));
           // Full jitter in [0.25*cap, cap] so retries are non-zero and spread out
           const jitteredSec = Math.max(1, Math.round(capSec * (0.25 + 0.75 * Math.random())));
+          const retryDelayMs = jitteredSec * this.timeScaleMs;
+          const nextRetryIso = new Date(Date.now() + retryDelayMs).toISOString();
 
           const attempt: DeliveryAttempt = {
             id: attemptId,
@@ -597,6 +717,8 @@ export class NotificationOrchestrator {
             status: 'RETRY_WAIT',
             current_step_index: stepIndex,
             current_retry: nextRetry,
+            next_retry_at: nextRetryIso,
+            last_error: `${result.errorCode}: ${result.errorMessage}`,
           });
           this.db.appendLog({
             job_id: job.id,
@@ -608,6 +730,7 @@ export class NotificationOrchestrator {
               next_retry: nextRetry,
               max_retries: step.max_retries,
               delay_sec: jitteredSec,
+              next_retry_at: nextRetryIso,
               error_code: result.errorCode,
               error_message: result.errorMessage,
             },
@@ -616,7 +739,7 @@ export class NotificationOrchestrator {
 
           this.scheduleTimer(
             `retry:${job.id}`,
-            jitteredSec * this.timeScaleMs,
+            retryDelayMs,
             () => this.processJobStep(job.id)
           );
           return;
@@ -673,6 +796,8 @@ export class NotificationOrchestrator {
         status: 'FAILED',
         current_step_index: stepIndex,
         current_retry: 0,
+        next_retry_at: null,
+        ack_deadline_at: null,
         failure_reason: 'ALL_CHANNELS_EXHAUSTED',
         completed_at: doneIso,
       });
@@ -709,6 +834,21 @@ export class NotificationOrchestrator {
     const adapter = CHANNEL_ADAPTERS[attempt.channel];
     const receipt = adapter.parseWebhook(body);
 
+    const payloadHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(body))
+      .digest('hex');
+    const externalEventId = String(body['event_id'] ?? `${providerMsgId}:${receipt.status}`);
+    const isNewWebhook = this.db.recordWebhookEventIfNew({
+      provider_name: providerName,
+      external_event_id: externalEventId,
+      provider_msg_id: providerMsgId,
+      payload_hash: payloadHash,
+    });
+    if (!isNewWebhook) {
+      return { matched: true, job_id: attempt.job_id, action: 'DUPLICATE_WEBHOOK_IGNORED' };
+    }
+
     let action = 'NO_OP';
     let shouldAdvance = false;
 
@@ -742,6 +882,9 @@ export class NotificationOrchestrator {
         this.db.updateJobState(job.id, {
           status: 'DELIVERED',
           delivered_channel: attempt.channel,
+          next_retry_at: null,
+          ack_deadline_at: null,
+          last_error: null,
           completed_at: nowIso,
         });
         this.db.appendLog({
@@ -820,6 +963,9 @@ export class NotificationOrchestrator {
         status: 'QUEUED',
         current_step_index: nextStep,
         current_retry: 0,
+        next_retry_at: null,
+        ack_deadline_at: null,
+        last_error: receipt.errorMessage ?? 'Async delivery failure reported by provider',
       });
       shouldAdvance = true;
       action = 'FALLBACK_TRIGGERED';
@@ -849,6 +995,8 @@ export class NotificationOrchestrator {
         this.db.updateJobState(job.id, {
           status: 'DELIVERED',
           delivered_channel: attempt.channel,
+          next_retry_at: null,
+          ack_deadline_at: null,
           completed_at: nowIso,
         });
         this.db.appendLog({
@@ -893,6 +1041,9 @@ export class NotificationOrchestrator {
         status: 'QUEUED',
         current_step_index: job.current_step_index + 1,
         current_retry: 0,
+        next_retry_at: null,
+        ack_deadline_at: null,
+        last_error: 'ACK_TIMEOUT',
       });
       shouldAdvance = true;
     });
@@ -900,6 +1051,93 @@ export class NotificationOrchestrator {
     if (shouldAdvance) {
       await this.processJobStep(jobId);
     }
+  }
+
+  public async reconcileJob(
+    jobId: string,
+    resolution: 'delivered' | 'failed',
+    reason?: string
+  ): Promise<NotificationJob> {
+    let shouldAdvance = false;
+
+    const result = await this.withJobLock(jobId, async () => {
+      const job = this.db.getJob(jobId);
+      if (!job) {
+        const err = new Error(`Notification "${jobId}" not found`);
+        (err as Error & { code: string; statusCode: number }).code = 'NOT_FOUND';
+        (err as Error & { code: string; statusCode: number }).statusCode = 404;
+        throw err;
+      }
+
+      if (job.status !== 'RECONCILIATION_REQUIRED') {
+        const err = new Error(`Notification is not awaiting reconciliation (status: ${job.status})`);
+        (err as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
+        (err as Error & { code: string; statusCode: number }).statusCode = 409;
+        throw err;
+      }
+
+      const attempt = this.db.getLatestAwaitingAttempt(job.id);
+      const nowIso = new Date().toISOString();
+
+      if (resolution === 'delivered') {
+        const channel = attempt?.channel ?? null;
+        if (attempt) {
+          this.db.updateAttempt(attempt.id, { status: 'DELIVERED', updated_at: nowIso });
+          if (attempt.provider_config_id) {
+            this.breaker.recordSuccess(attempt.provider_config_id);
+          }
+        }
+        this.db.updateJobState(job.id, {
+          status: 'DELIVERED',
+          delivered_channel: channel,
+          last_error: null,
+          completed_at: nowIso,
+        });
+        this.db.appendLog({
+          job_id: job.id,
+          attempt_id: attempt?.id ?? null,
+          event_type: 'RECONCILED_DELIVERED',
+          channel,
+          details: { reason: reason ?? 'operator_reconciled' },
+          occurred_at: nowIso,
+        });
+        return this.db.getJob(job.id)!;
+      }
+
+      if (attempt) {
+        this.db.updateAttempt(attempt.id, {
+          status: 'FAILED',
+          error_message: reason ?? 'Reconciled as failed',
+          updated_at: nowIso,
+        });
+      }
+      const policy = this.db.getPolicy(job.policy_id);
+      if (policy) {
+        await this.logFallbackIfNext(
+          job.tenant_id,
+          job.id,
+          policy.steps,
+          job.current_step_index,
+          'UNKNOWN',
+          'RECONCILED_FAILED'
+        );
+      }
+      this.db.updateJobState(job.id, {
+        status: 'QUEUED',
+        current_step_index: job.current_step_index + 1,
+        current_retry: 0,
+        last_error: reason ?? 'Reconciled as failed',
+      });
+      shouldAdvance = true;
+      return this.db.getJob(job.id)!;
+    });
+
+    if (shouldAdvance) {
+      await this.processJobStep(jobId);
+      return this.db.getJob(jobId)!;
+    }
+
+    return result;
   }
 
   private recordSkippedAttempt(

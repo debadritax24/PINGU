@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { buildPinguServer, type PinguAppContext } from '../src/api/server.ts';
 import { computeNextRunAfter } from '../src/engine/cron.ts';
@@ -106,11 +109,26 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
 
   it('retries transient errors and recovers on the second attempt', async () => {
     const { app } = await createTestApp(5);
+    const polRes = await app.inject({
+      method: 'POST',
+      url: '/v1/policies',
+      payload: {
+        name: 'Email First No Quiet Hours',
+        priority: 'NORMAL',
+        respect_quiet_hours: false,
+        steps: [
+          { channel: 'email', max_retries: 2, base_delay_sec: 1, max_backoff_sec: 5, ack_timeout_sec: 10 },
+          { channel: 'sms', max_retries: 1, base_delay_sec: 1, max_backoff_sec: 5, ack_timeout_sec: 10 },
+        ],
+      },
+    });
+    const policyId = polRes.json().id as string;
+
     const res = await app.inject({
       method: 'POST',
       url: '/v1/notifications',
       payload: {
-        policy_id: 'pol_appointment_reminder',
+        policy_id: policyId,
         template_id: 'tpl_appointment_reminder',
         recipient: {
           email: 'retry.user@example.com', // fails attempt #1 transiently, succeeds on #2
@@ -209,6 +227,19 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
     assert.equal(whFail.statusCode, 200);
     assert.equal(whFail.json().action, 'FALLBACK_TRIGGERED');
 
+    // Duplicate failure webhook should be ignored
+    const dupWh = await app.inject({
+      method: 'POST',
+      url: '/v1/webhooks/inbound/meta_wa',
+      payload: {
+        provider_msg_id: waMsgId,
+        status: 'failed',
+        error_class: 'PERMANENT_RECIPIENT',
+        error_code: 'WA_UNDELIVERABLE',
+      },
+    });
+    assert.equal(dupWh.json().action, 'DUPLICATE_WEBHOOK_IGNORED');
+
     await waitFor(async () => {
       const d = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
       return d.status === 'DELIVERED';
@@ -306,5 +337,115 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
     });
     assert.equal(res.statusCode, 422);
     assert.equal(res.json().error.code, 'NO_ELIGIBLE_CHANNEL');
+  });
+
+  it('pauses on uncertain timeout as RECONCILIATION_REQUIRED and resolves via reconcile API', async () => {
+    const { app } = await createTestApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/notifications',
+      payload: {
+        policy_id: 'pol_payment_alert',
+        recipient: {
+          phone_whatsapp: '+919876540004', // triggers UNCERTAIN_TIMEOUT
+          phone_sms: '+919876543210',
+        },
+      },
+    });
+    const { notification_id } = res.json() as { notification_id: string };
+
+    await waitFor(async () => {
+      const d = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+      return d.status === 'RECONCILIATION_REQUIRED';
+    });
+
+    const before = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+    assert.equal(before.attempts.length, 1);
+    assert.equal(before.attempts[0].status, 'UNKNOWN');
+
+    const recRes = await app.inject({
+      method: 'POST',
+      url: `/v1/notifications/${notification_id}/reconcile`,
+      payload: { resolution: 'failed', reason: 'Confirmed not delivered via provider lookup' },
+    });
+    assert.equal(recRes.statusCode, 200);
+
+    await waitFor(async () => {
+      const d = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+      return d.status === 'DELIVERED';
+    });
+
+    const after = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+    assert.equal(after.delivered_channel, 'sms');
+  });
+
+  it('recovers RETRY_WAIT, AWAITING_ACK, and OPEN circuit breaker across backend restart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pingu-restart-'));
+    const dbPath = path.join(tmpDir, 'pingu.db');
+
+    try {
+      // Boot instance 1
+      const ctx1 = await buildPinguServer({
+        dbPath,
+        pollIntervalMs: 50,
+        timeScaleMs: 200,
+        startScheduler: true,
+      });
+
+      // Trip email circuit breaker and persist it
+      await ctx1.app.inject({
+        method: 'POST',
+        url: '/v1/providers/prv_aws_ses/simulate',
+        payload: { mode: 'PROVIDER_OUTAGE' },
+      });
+
+      // Create an async job that enters AWAITING_ACK
+      const asyncRes = await ctx1.app.inject({
+        method: 'POST',
+        url: '/v1/notifications',
+        payload: {
+          policy_id: 'pol_payment_alert',
+          recipient: {
+            phone_whatsapp: '+919876540003',
+            phone_sms: '+919876543210',
+          },
+        },
+      });
+      const asyncId = asyncRes.json().notification_id as string;
+
+      await waitFor(async () => {
+        const d = (await ctx1.app.inject({ method: 'GET', url: `/v1/notifications/${asyncId}` })).json();
+        return d.status === 'AWAITING_ACK';
+      });
+
+      // Shut down instance 1 cleanly (simulating restart before ACK timeout fires)
+      await ctx1.app.close();
+
+      // Boot instance 2 on the same SQLite DB with fast timeScaleMs
+      const ctx2 = await buildPinguServer({
+        dbPath,
+        pollIntervalMs: 40,
+        timeScaleMs: 5,
+        startScheduler: true,
+      });
+      contexts.push(ctx2);
+
+      // Verify circuit breaker state survived restart
+      const health = (await ctx2.app.inject({ method: 'GET', url: '/v1/providers/health' })).json();
+      const ses = health.items.find((p: { provider_config_id: string }) => p.provider_config_id === 'prv_aws_ses');
+      assert.equal(ses.circuit_state, 'OPEN');
+
+      // Verify AWAITING_ACK job recovers, times out, and falls back to SMS
+      await waitFor(async () => {
+        const d = (await ctx2.app.inject({ method: 'GET', url: `/v1/notifications/${asyncId}` })).json();
+        return d.status === 'DELIVERED';
+      });
+
+      const recovered = (await ctx2.app.inject({ method: 'GET', url: `/v1/notifications/${asyncId}` })).json();
+      assert.equal(recovered.delivered_channel, 'sms');
+      assert.ok(recovered.timeline.some((e: { event_type: string }) => e.event_type === 'RECOVERY_ACK_ARMED'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -34,7 +34,7 @@ export interface PinguAppContext {
 
 export async function buildPinguServer(options: BuildServerOptions = {}): Promise<PinguAppContext> {
   const db = new PinguDatabase(options.dbPath ?? path.resolve(process.cwd(), 'data', 'pingu.db'));
-  const breaker = new ProviderCircuitBreaker();
+  const breaker = new ProviderCircuitBreaker({ db });
   const orchestrator = new NotificationOrchestrator(db, breaker, {
     pollIntervalMs: options.pollIntervalMs ?? 1000,
     timeScaleMs: options.timeScaleMs ?? 1000,
@@ -159,6 +159,22 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     const { id } = request.params as { id: string };
     const canceled = await orchestrator.cancelNotification(id);
     return { notification_id: canceled.id, status: canceled.status, completed_at: canceled.completed_at };
+  });
+
+  app.post('/v1/notifications/:id/reconcile', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { resolution?: 'delivered' | 'failed'; reason?: string };
+    if (body.resolution !== 'delivered' && body.resolution !== 'failed') {
+      return reply.status(400).send({
+        error: { code: 'INVALID_REQUEST', message: 'resolution must be "delivered" or "failed"' },
+      });
+    }
+    const updated = await orchestrator.reconcileJob(id, body.resolution, body.reason);
+    return {
+      notification_id: updated.id,
+      status: updated.status,
+      delivered_channel: updated.delivered_channel,
+    };
   });
 
   // 2. Fallback Policies API

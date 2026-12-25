@@ -4,7 +4,11 @@ export type FailureClass =
   | 'TRANSIENT'
   | 'PERMANENT_RECIPIENT'
   | 'PERMANENT_CONTENT'
-  | 'PROVIDER_OUTAGE';
+  | 'PROVIDER_OUTAGE'
+  | 'RATE_LIMITED'
+  | 'AUTHENTICATION_ERROR'
+  | 'INVALID_REQUEST'
+  | 'UNKNOWN';
 
 export type JobStatus =
   | 'SCHEDULED'
@@ -12,6 +16,7 @@ export type JobStatus =
   | 'DISPATCHING'
   | 'RETRY_WAIT'
   | 'AWAITING_ACK'
+  | 'RECONCILIATION_REQUIRED'
   | 'DELIVERED'
   | 'FAILED'
   | 'CANCELED'
@@ -20,6 +25,7 @@ export type JobStatus =
 export type AttemptStatus =
   | 'SKIPPED'
   | 'AWAITING_ACK'
+  | 'UNKNOWN'
   | 'DELIVERED'
   | 'LATE_DELIVERED'
   | 'RETRY_SCHEDULED'
@@ -35,7 +41,8 @@ export type SimulationMode =
   | 'TRANSIENT_ERROR'
   | 'PROVIDER_OUTAGE'
   | 'PERMANENT_ERROR'
-  | 'ASYNC_TIMEOUT';
+  | 'ASYNC_TIMEOUT'
+  | 'UNCERTAIN_TIMEOUT';
 
 export interface ProviderConfig {
   id: string;
@@ -114,10 +121,14 @@ export interface NotificationJob {
   current_retry: number;
   delivered_channel: Channel | null;
   failure_reason: string | null;
+  last_error: string | null;
   scheduled_at: string;
+  next_retry_at: string | null;
+  ack_deadline_at: string | null;
   expires_at: string | null;
   completed_at: string | null;
   created_at: string;
+  updated_at: string;
 }
 
 export interface DeliveryAttempt {
@@ -163,6 +174,18 @@ export interface RecurringSchedule {
   created_at: string;
 }
 
+export interface ProviderHealthRecord {
+  provider_config_id: string;
+  circuit_state: CircuitState;
+  simulation_mode: SimulationMode;
+  consecutive_failures: number;
+  outcomes: boolean[];
+  opened_at: string | null;
+  last_success_at: string | null;
+  last_error_at: string | null;
+  updated_at: string;
+}
+
 export interface ProviderHealthStatus {
   provider_config_id: string;
   provider_name: string;
@@ -173,4 +196,6 @@ export interface ProviderHealthStatus {
   recent_error_rate: number;
   recent_sample_count: number;
   opened_until: string | null;
+  last_success_at: string | null;
+  last_error_at: string | null;
 }

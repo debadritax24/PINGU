@@ -179,6 +179,16 @@ class BaseSimulatedAdapter implements ChannelAdapter {
       };
     }
 
+    if (simulationMode === 'UNCERTAIN_TIMEOUT') {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'UNKNOWN',
+        errorCode: 'GATEWAY_TIMEOUT_UNCERTAIN',
+        errorMessage: `Request timed out after ${this.channel} dispatch; delivery outcome unknown`,
+        latencyMs,
+      };
+    }
+
     // 2. Contact-pattern rules for repeatable end-to-end scenario testing
     const target = message.to.toLowerCase();
     if (
@@ -211,6 +221,16 @@ class BaseSimulatedAdapter implements ChannelAdapter {
         errorClass: 'TRANSIENT',
         errorCode: '503_TIMEOUT',
         errorMessage: `Temporary upstream timeout on attempt #1 for ${this.channel}`,
+        latencyMs,
+      };
+    }
+
+    if (target.includes('uncertain') || target.endsWith('0004')) {
+      return {
+        outcome: 'ERROR',
+        errorClass: 'UNKNOWN',
+        errorCode: 'GATEWAY_TIMEOUT_UNCERTAIN',
+        errorMessage: `Ambiguous gateway timeout on ${this.channel}; reconciliation required`,
         latencyMs,
       };
     }
