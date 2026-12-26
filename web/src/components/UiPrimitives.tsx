@@ -279,15 +279,56 @@ export function ErrorBanner({
   );
 }
 
-export function ToastStack({ toasts }: { toasts: ToastItem[] }) {
+export function ToastStack({
+  toasts,
+  onDismiss,
+}: {
+  toasts: ToastItem[];
+  onDismiss?: (id: string) => void;
+}) {
   if (toasts.length === 0) return null;
   return (
     <div className="toast-stack" role="status" aria-live="polite">
       {toasts.map((t) => (
-        <div key={t.id} className={`toast ${t.type}`}>
-          {t.message}
+        <div
+          key={t.id}
+          className={`toast ${t.type}`}
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}
+        >
+          <span>{t.message}</span>
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={() => onDismiss(t.id)}
+              aria-label="Dismiss notification"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--muted)',
+                cursor: 'pointer',
+                padding: 2,
+                fontSize: '0.9rem',
+              }}
+            >
+              ×
+            </button>
+          )}
         </div>
       ))}
+    </div>
+  );
+}
+
+export function LoadingSkeleton() {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} aria-busy="true">
+      <div className="skeleton-box" style={{ height: 140 }} />
+      <div className="kpi-grid">
+        <div className="skeleton-box" />
+        <div className="skeleton-box" />
+        <div className="skeleton-box" />
+        <div className="skeleton-box" />
+      </div>
     </div>
   );
 }

@@ -187,6 +187,7 @@ export function NotificationDetailsPage({
                               notify('success', 'Simulated delivery webhook received');
                               return onRefresh();
                             })
+                            .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
                         }
                       >
                         Simulate Delivered Webhook
@@ -206,6 +207,7 @@ export function NotificationDetailsPage({
                               notify('info', 'Simulated failure webhook triggered fallback');
                               return onRefresh();
                             })
+                            .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
                         }
                       >
                         Simulate Failed Webhook

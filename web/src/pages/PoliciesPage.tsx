@@ -8,6 +8,7 @@ import {
 import { StatusBadge } from '../components/UiPrimitives.tsx';
 
 interface StepDraft {
+  _key: string;
   channel: Channel;
   max_retries: number;
   base_delay_sec: number;
@@ -16,9 +17,9 @@ interface StepDraft {
 }
 
 const DEFAULT_STEPS: StepDraft[] = [
-  { channel: 'email', max_retries: 2, base_delay_sec: 5, max_backoff_sec: 30, ack_timeout_sec: 20 },
-  { channel: 'sms', max_retries: 2, base_delay_sec: 5, max_backoff_sec: 30, ack_timeout_sec: 20 },
-  { channel: 'whatsapp', max_retries: 1, base_delay_sec: 5, max_backoff_sec: 20, ack_timeout_sec: 15 },
+  { _key: 's0', channel: 'email', max_retries: 2, base_delay_sec: 5, max_backoff_sec: 30, ack_timeout_sec: 20 },
+  { _key: 's1', channel: 'sms', max_retries: 2, base_delay_sec: 5, max_backoff_sec: 30, ack_timeout_sec: 20 },
+  { _key: 's2', channel: 'whatsapp', max_retries: 1, base_delay_sec: 5, max_backoff_sec: 20, ack_timeout_sec: 15 },
 ];
 
 export function PoliciesPage({
@@ -45,6 +46,7 @@ export function PoliciesPage({
     setRespectQuietHours(pol.respect_quiet_hours);
     setSteps(
       pol.steps.map((s) => ({
+        _key: s.id,
         channel: s.channel,
         max_retries: s.max_retries,
         base_delay_sec: s.base_delay_sec,
@@ -182,7 +184,7 @@ export function PoliciesPage({
           </div>
 
           {steps.map((step, idx) => (
-            <div key={idx} className="timeline-item" style={{ marginBottom: 10 }}>
+            <div key={step._key} className="timeline-item" style={{ marginBottom: 10 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
                 <strong>
                   {idx === 0 ? 'Primary Channel' : idx === 1 ? 'Secondary Fallback' : `Fallback #${idx + 1}`}
@@ -254,6 +256,7 @@ export function PoliciesPage({
                   setSteps((prev) => [
                     ...prev,
                     {
+                      _key: `s_${Date.now()}_${Math.random()}`,
                       channel: 'sms',
                       max_retries: 1,
                       base_delay_sec: 5,

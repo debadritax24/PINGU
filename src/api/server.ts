@@ -583,7 +583,17 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
       }
 
       const tz = body.timezone ?? 'UTC';
-      const nextRun = computeNextRunAfter(body.cron_expression, new Date(), tz);
+      let nextRun: Date;
+      try {
+        nextRun = computeNextRunAfter(body.cron_expression, new Date(), tz);
+      } catch (err) {
+        return reply.status(400).send({
+          error: {
+            code: 'INVALID_REQUEST',
+            message: err instanceof Error ? err.message : 'Invalid cron_expression or timezone',
+          },
+        });
+      }
       const schedule: RecurringSchedule = {
         id: `sch_${crypto.randomBytes(6).toString('hex')}`,
         tenant_id: request.auth!.tenantId,
@@ -812,26 +822,22 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
 
       let recoveryJobId: string | null = null;
       if (scenario === 'H_CIRCUIT_BREAKER_RECOVERY' && emailProv) {
-        setTimeout(() => {
-          breaker.setSimulationMode(emailProv.id, 'NORMAL');
-          void orchestrator
-            .scheduleNotification({
-              tenant_id: tenantId,
-              policy_id: chosenPolicy.id,
-              template_id: 'tpl_appointment_reminder',
-              recipient: { ...recipient, email: 'recovered@sim.pingu' },
-              variables: {
-                customer_name: 'Simulator User',
-                event_name: 'Circuit Recovered Probe',
-                date_time: new Date().toLocaleTimeString(),
-                location: 'PINGU Lab',
-              },
-              metadata: { is_simulator: true, scenario_id: `${scenario}_RECOVERED` },
-            })
-            .then((r) => {
-              recoveryJobId = r.job.id;
-            });
-        }, 250);
+        await new Promise((r) => setTimeout(r, 150));
+        breaker.setSimulationMode(emailProv.id, 'NORMAL');
+        const recovered = await orchestrator.scheduleNotification({
+          tenant_id: tenantId,
+          policy_id: chosenPolicy.id,
+          template_id: 'tpl_appointment_reminder',
+          recipient: { ...recipient, email: 'recovered@sim.pingu' },
+          variables: {
+            customer_name: 'Simulator User',
+            event_name: 'Circuit Recovered Probe',
+            date_time: new Date().toLocaleTimeString(),
+            location: 'PINGU Lab',
+          },
+          metadata: { is_simulator: true, scenario_id: `${scenario}_RECOVERED` },
+        });
+        recoveryJobId = recovered.job.id;
       }
 
       return reply.status(202).send({

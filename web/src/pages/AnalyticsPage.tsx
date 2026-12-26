@@ -13,13 +13,13 @@ export function AnalyticsPage({ analytics }: { analytics: AnalyticsSummary | nul
   const channelSuccessData = (['whatsapp', 'sms', 'email'] as const).map((ch) => ({
     label: ch.toUpperCase(),
     value: analytics.channel_stats[ch].delivered,
-    color: ch === 'whatsapp' ? '#22c55e' : ch === 'sms' ? '#3b82f6' : '#a855f7',
+    color: ch === 'whatsapp' ? 'var(--accent)' : ch === 'sms' ? 'var(--coral)' : '#8da89d',
   }));
 
   const failureReasonData = analytics.failure_reasons.map((r) => ({
     label: r.reason,
     value: r.count,
-    color: '#ef4444',
+    color: 'var(--red)',
   }));
 
   return (

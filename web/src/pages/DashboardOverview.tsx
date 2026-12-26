@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   pinguApi,
   type AnalyticsSummary,
@@ -93,6 +93,12 @@ export function DashboardOverview({
   const [quickPolicyId, setQuickPolicyId] = useState(policies[0]?.id ?? 'pol_payment_alert');
   const [quickMsg, setQuickMsg] = useState('');
   const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    if (policies.length > 0 && !policies.some((p) => p.id === quickPolicyId)) {
+      setQuickPolicyId(policies[0].id);
+    }
+  }, [policies, quickPolicyId]);
 
   const hour = new Date().getHours();
   const greeting =

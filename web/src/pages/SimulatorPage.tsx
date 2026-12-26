@@ -93,6 +93,12 @@ export function SimulatorPage({
   const hasRealProvider = providers.some((p) => p.provider_mode === 'REAL');
 
   useEffect(() => {
+    if (policies.length > 0 && !policies.some((p) => p.id === policyId)) {
+      setPolicyId(policies.find((p) => p.id === 'pol_sim_email_sms_wa')?.id ?? policies[0].id);
+    }
+  }, [policies, policyId]);
+
+  useEffect(() => {
     if (!activeJob) return;
     if (
       activeJob.status === 'DELIVERED' ||
@@ -103,10 +109,24 @@ export function SimulatorPage({
       return;
     }
     const timer = setInterval(() => {
-      void pinguApi.getJob(activeJob.id).then(setActiveJob).catch(() => {});
-    }, 500);
+      void pinguApi
+        .getJob(activeJob.id)
+        .then((fresh) => {
+          setActiveJob(fresh);
+          if (
+            fresh.status === 'DELIVERED' ||
+            fresh.status === 'FAILED' ||
+            fresh.status === 'EXPIRED' ||
+            fresh.status === 'CANCELED' ||
+            fresh.status === 'RECONCILIATION_REQUIRED'
+          ) {
+            void onRefresh();
+          }
+        })
+        .catch(() => {});
+    }, 350);
     return () => clearInterval(timer);
-  }, [activeJob?.id, activeJob?.status]);
+  }, [activeJob?.id, activeJob?.status, onRefresh]);
 
   const handleRun = async () => {
     setRunning(true);
@@ -272,7 +292,12 @@ export function SimulatorPage({
                       onClick={() =>
                         void pinguApi
                           .reconcileNotification(activeJob.id, 'delivered', 'Simulator confirmed')
-                          .then(() => pinguApi.getJob(activeJob.id).then(setActiveJob))
+                          .then(() => pinguApi.getJob(activeJob.id))
+                          .then((fresh) => {
+                            setActiveJob(fresh);
+                            return onRefresh();
+                          })
+                          .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
                       }
                     >
                       Reconcile: Delivered
@@ -282,7 +307,12 @@ export function SimulatorPage({
                       onClick={() =>
                         void pinguApi
                           .reconcileNotification(activeJob.id, 'failed', 'Simulator confirmed failed')
-                          .then(() => pinguApi.getJob(activeJob.id).then(setActiveJob))
+                          .then(() => pinguApi.getJob(activeJob.id))
+                          .then((fresh) => {
+                            setActiveJob(fresh);
+                            return onRefresh();
+                          })
+                          .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
                       }
                     >
                       Reconcile: Failed (Advance Fallback)

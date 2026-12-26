@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   getApiKey,
   pinguApi,
@@ -33,6 +33,10 @@ export function SettingsPage({
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyRole, setNewKeyRole] = useState<ApiKeyRole>('DEVELOPER');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWebhookUrl(tenant?.webhook_url ?? '');
+  }, [tenant?.webhook_url]);
 
   const handleSaveClientKey = (e: React.FormEvent) => {
     e.preventDefault();

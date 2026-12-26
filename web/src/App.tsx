@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   pinguApi,
   type AnalyticsSummary,
@@ -13,6 +13,7 @@ import {
 } from './api.ts';
 import {
   ErrorBanner,
+  LoadingSkeleton,
   PinguLogo,
   SectionStoryBanner,
   ToastStack,
@@ -156,6 +157,10 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  const selectedJobIdRef = useRef<string | null>(null);
+  selectedJobIdRef.current = selectedJob?.id ?? null;
+  const isRefreshingRef = useRef(false);
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try {
@@ -165,15 +170,26 @@ export default function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileNavOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileNavOpen]);
+
   const notify = useCallback((type: ToastItem['type'], message: string) => {
     const id = `${Date.now()}_${Math.random()}`;
-    setToasts((prev) => [...prev, { id, type, message }]);
+    setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
   }, []);
 
   const refreshAll = useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
     try {
       const [an, pr, po, tp, jb, sc, lg, tn, ak, sim] = await Promise.all([
         pinguApi.getAnalytics(),
@@ -199,18 +215,21 @@ export default function App() {
       setSimulatorRuns(sim.items);
       setErrorMsg(null);
 
-      if (selectedJob) {
-        const fresh = await pinguApi.getJob(selectedJob.id);
+      if (selectedJobIdRef.current) {
+        const fresh = await pinguApi.getJob(selectedJobIdRef.current);
         setSelectedJob(fresh);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
+      isRefreshingRef.current = false;
       setLoading(false);
     }
-  }, [selectedJob?.id]);
+  }, []);
 
   const refreshLive = useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
     try {
       const [an, pr, jb, lg, sim] = await Promise.all([
         pinguApi.getAnalytics(),
@@ -226,16 +245,17 @@ export default function App() {
       setSimulatorRuns(sim.items);
       setErrorMsg(null);
 
-      if (selectedJob) {
-        const fresh = await pinguApi.getJob(selectedJob.id);
+      if (selectedJobIdRef.current) {
+        const fresh = await pinguApi.getJob(selectedJobIdRef.current);
         setSelectedJob(fresh);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
+      isRefreshingRef.current = false;
       setLoading(false);
     }
-  }, [selectedJob?.id]);
+  }, []);
 
   useEffect(() => {
     void refreshAll();
@@ -266,6 +286,11 @@ export default function App() {
 
   return (
     <div className="layout">
+      <div
+        className={`mobile-backdrop ${mobileNavOpen ? 'open' : ''}`}
+        onClick={() => setMobileNavOpen(false)}
+        aria-hidden="true"
+      />
       <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`}>
         <div>
           <div className="brand-row">
@@ -384,6 +409,7 @@ export default function App() {
               className="mobile-menu-btn"
               onClick={() => setMobileNavOpen((v) => !v)}
               aria-label="Toggle navigation"
+              aria-expanded={mobileNavOpen}
             >
               ☰
             </button>
@@ -420,7 +446,7 @@ export default function App() {
         <main className="content">
           {errorMsg && <ErrorBanner message={errorMsg} onRetry={() => void refreshAll()} />}
           {loading && !analytics ? (
-            <div className="card">Loading PINGU workspace...</div>
+            <LoadingSkeleton />
           ) : (
             <div key={page} className="page-enter">
               {page !== 'dashboard' && (
@@ -523,7 +549,10 @@ export default function App() {
         </main>
       </div>
 
-      <ToastStack toasts={toasts} />
+      <ToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
     </div>
   );
 }

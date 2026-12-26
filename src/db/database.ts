@@ -823,12 +823,22 @@ export class PinguDatabase {
     const id = `tpl_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const tenantId = input.tenant_id ?? DEFAULT_TENANT_ID;
-    this.db
-      .prepare(
-        `INSERT INTO notification_templates (id, tenant_id, slug, name, channel_variants_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, tenantId, input.slug, input.name, JSON.stringify(input.channel_variants), now);
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO notification_templates (id, tenant_id, slug, name, channel_variants_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(id, tenantId, input.slug, input.name, JSON.stringify(input.channel_variants), now);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('UNIQUE constraint')) {
+        const conflict = new Error(`Template slug "${input.slug}" already exists`);
+        (conflict as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
+        (conflict as Error & { code: string; statusCode: number }).statusCode = 409;
+        throw conflict;
+      }
+      throw err;
+    }
     return this.getTemplate(id)!;
   }
 
@@ -843,19 +853,29 @@ export class PinguDatabase {
   ): NotificationTemplate | null {
     const existing = this.getTemplate(templateId);
     if (!existing || existing.tenant_id !== tenantId) return null;
-    this.db
-      .prepare(
-        `UPDATE notification_templates
-         SET name = ?, slug = ?, channel_variants_json = ?
-         WHERE id = ? AND tenant_id = ?`
-      )
-      .run(
-        input.name ?? existing.name,
-        input.slug ?? existing.slug,
-        JSON.stringify(input.channel_variants ?? existing.channel_variants),
-        templateId,
-        tenantId
-      );
+    try {
+      this.db
+        .prepare(
+          `UPDATE notification_templates
+           SET name = ?, slug = ?, channel_variants_json = ?
+           WHERE id = ? AND tenant_id = ?`
+        )
+        .run(
+          input.name ?? existing.name,
+          input.slug ?? existing.slug,
+          JSON.stringify(input.channel_variants ?? existing.channel_variants),
+          templateId,
+          tenantId
+        );
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('UNIQUE constraint')) {
+        const conflict = new Error(`Template slug "${input.slug}" already exists`);
+        (conflict as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
+        (conflict as Error & { code: string; statusCode: number }).statusCode = 409;
+        throw conflict;
+      }
+      throw err;
+    }
     return this.getTemplate(templateId)!;
   }
 

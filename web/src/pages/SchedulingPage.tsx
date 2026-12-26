@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   pinguApi,
   type FallbackPolicy,
@@ -34,6 +34,12 @@ export function SchedulingPage({
   const [templateId, setTemplateId] = useState(templates[0]?.id ?? '');
   const [email, setEmail] = useState('ops@example.com');
   const [phoneSms, setPhoneSms] = useState('+919876543210');
+
+  useEffect(() => {
+    if (policies.length > 0 && !policies.some((p) => p.id === policyId)) {
+      setPolicyId(policies[0].id);
+    }
+  }, [policies, policyId]);
 
   const upcomingJobs = jobs.filter((j) => j.status === 'SCHEDULED');
   const expiredOrCanceled = jobs.filter((j) => j.status === 'EXPIRED' || j.status === 'CANCELED');
@@ -164,6 +170,7 @@ export function SchedulingPage({
                               notify('info', `Paused "${sch.name}"`);
                               return onRefresh();
                             })
+                            .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
                         }
                       >
                         Pause
@@ -178,6 +185,7 @@ export function SchedulingPage({
                               notify('success', `Resumed "${sch.name}"`);
                               return onRefresh();
                             })
+                            .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
                         }
                       >
                         Resume
@@ -227,7 +235,13 @@ export function SchedulingPage({
                           className="btn btn-sm btn-danger"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void pinguApi.cancelNotification(j.id).then(() => onRefresh());
+                            void pinguApi
+                              .cancelNotification(j.id)
+                              .then(() => {
+                                notify('info', `Canceled ${j.id}`);
+                                return onRefresh();
+                              })
+                              .catch((err) => notify('error', err instanceof Error ? err.message : String(err)));
                           }}
                         >
                           Cancel

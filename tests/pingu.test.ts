@@ -928,6 +928,31 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
     const tplDel = await app.inject({ method: 'DELETE', url: `/v1/templates/${tplId}` });
     assert.equal(tplDel.statusCode, 200);
 
+    // Duplicate template slug returns 409 STATE_CONFLICT (not 500)
+    const dupTpl = await app.inject({
+      method: 'POST',
+      url: '/v1/templates',
+      payload: {
+        slug: 'payment_alert',
+        name: 'Duplicate Slug',
+        channel_variants: { email: { subject: 'S', body: 'B' } },
+      },
+    });
+    assert.equal(dupTpl.statusCode, 409);
+
+    // Invalid cron returns 400 INVALID_REQUEST (not 500)
+    const badCron = await app.inject({
+      method: 'POST',
+      url: '/v1/schedules',
+      payload: {
+        name: 'Bad Cron',
+        policy_id: 'pol_payment_alert',
+        cron_expression: 'not a cron',
+        recipient: { email: 'a@b.com' },
+      },
+    });
+    assert.equal(badCron.statusCode, 400);
+
     // Enriched analytics summary
     const summaryRes = await app.inject({ method: 'GET', url: '/v1/analytics/summary' });
     assert.equal(summaryRes.statusCode, 200);

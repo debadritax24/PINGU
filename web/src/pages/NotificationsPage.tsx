@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   pinguApi,
   type Channel,
@@ -49,6 +49,12 @@ export function NotificationsPage({
   const [varRef, setVarRef] = useState('INV-2026-441');
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (policies.length > 0 && !policies.some((p) => p.id === policyId)) {
+      setPolicyId(policies[0].id);
+    }
+  }, [policies, policyId]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return jobs.filter((j) => {
@@ -64,7 +70,8 @@ export function NotificationsPage({
   }, [jobs, search, statusFilter, channelFilter, dateFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
+  const safePage = Math.min(page, totalPages);
+  const paged = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const selectedTemplate = templates.find((t) => t.id === templateId);
 
@@ -390,18 +397,18 @@ export function NotificationsPage({
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               className="btn btn-sm btn-ghost"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={safePage <= 1}
+              onClick={() => setPage(Math.max(1, safePage - 1))}
             >
               Previous
             </button>
             <span className="kpi-sub" style={{ alignSelf: 'center' }}>
-              Page {page} / {totalPages}
+              Page {safePage} / {totalPages}
             </span>
             <button
               className="btn btn-sm btn-ghost"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safePage >= totalPages}
+              onClick={() => setPage(Math.min(totalPages, safePage + 1))}
             >
               Next
             </button>
