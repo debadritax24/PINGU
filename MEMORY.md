@@ -71,6 +71,10 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - `npx tsc -p web/tsconfig.json --noEmit` (typecheck React frontend)
   - `npm run build` (runs `tsc --noEmit && vite build --config web/vite.config.ts`)
   - `npm test` (`node --test tests/*.test.ts`, uses `Fastify.inject()` and `timeScaleMs` for sub-second retry/ACK-timeout verification)
+  - `npm run test:web` (`vitest run --config web/vitest.config.ts`, React Testing Library + `jsdom` component tests)
+- **Live Fallback Simulator (`/v1/simulator/*`, `web/src/pages/SimulatorPage.tsx`)**:
+  - Uses the real `NotificationOrchestrator` and `pol_sim_email_sms_wa` (`Email → SMS → WhatsApp`) with `metadata.is_simulator = true`.
+  - Rejects `POST /v1/simulator/run` and `POST /v1/providers/:providerId/simulate` with `409` if any targeted channel is configured in `REAL` mode.
 - **JSDoc + Cron Gotcha**: Never write `*/` (such as `*/step` or `*/5`) inside `/** ... */` block comments in `.ts` files—TypeScript parses `*/` as the end of the comment block.
 - **Gitignore**: `node_modules/`, `dist/`, `data/`, `*.db*`, and `.env` are gitignored.
 

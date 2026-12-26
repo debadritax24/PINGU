@@ -26,6 +26,7 @@ import { PoliciesPage } from './pages/PoliciesPage.tsx';
 import { ProvidersPage } from './pages/ProvidersPage.tsx';
 import { SchedulingPage } from './pages/SchedulingPage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
+import { SimulatorPage } from './pages/SimulatorPage.tsx';
 import { TemplatesPage } from './pages/TemplatesPage.tsx';
 
 type PageId =
@@ -33,6 +34,7 @@ type PageId =
   | 'notifications'
   | 'details'
   | 'scheduling'
+  | 'simulator'
   | 'policies'
   | 'providers'
   | 'templates'
@@ -45,6 +47,7 @@ const PAGE_LABELS: Record<PageId, { group: string; title: string }> = {
   notifications: { group: 'Operations', title: 'Notifications' },
   details: { group: 'Operations', title: 'Notification Details' },
   scheduling: { group: 'Operations', title: 'Scheduling' },
+  simulator: { group: 'Lab', title: 'Simulator' },
   policies: { group: 'Orchestration', title: 'Fallback Policies' },
   templates: { group: 'Orchestration', title: 'Templates' },
   providers: { group: 'Infrastructure', title: 'Providers & Health' },
@@ -78,6 +81,7 @@ export default function App() {
   const [jobs, setJobs] = useState<NotificationJob[]>([]);
   const [selectedJob, setSelectedJob] = useState<NotificationJob | null>(null);
   const [schedules, setSchedules] = useState<RecurringSchedule[]>([]);
+  const [simulatorRuns, setSimulatorRuns] = useState<NotificationJob[]>([]);
   const [logs, setLogs] = useState<DeliveryLog[]>([]);
   const [tenant, setTenant] = useState<TenantInfo | null>(null);
   const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
@@ -104,7 +108,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [an, pr, po, tp, jb, sc, lg, tn, ak] = await Promise.all([
+      const [an, pr, po, tp, jb, sc, lg, tn, ak, sim] = await Promise.all([
         pinguApi.getAnalytics(),
         pinguApi.listProviders(),
         pinguApi.listPolicies(),
@@ -114,6 +118,7 @@ export default function App() {
         pinguApi.listLogs({ limit: 150 }),
         pinguApi.getTenant(),
         pinguApi.listApiKeys(),
+        pinguApi.listSimulatorRuns(),
       ]);
       setAnalytics(an);
       setProviders(pr.items);
@@ -124,6 +129,7 @@ export default function App() {
       setLogs(lg.items);
       setTenant(tn);
       setApiKeys(ak.items);
+      setSimulatorRuns(sim.items);
       setErrorMsg(null);
 
       if (selectedJob) {
@@ -139,7 +145,10 @@ export default function App() {
 
   useEffect(() => {
     void refreshAll();
-    const timer = setInterval(() => void refreshAll(), 3000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshAll();
+    }, 4000);
     return () => clearInterval(timer);
   }, [refreshAll]);
 
@@ -191,6 +200,12 @@ export default function App() {
             onClick={() => navigate('scheduling')}
           >
             Scheduling
+          </button>
+          <button
+            className={`nav-item ${page === 'simulator' ? 'active' : ''}`}
+            onClick={() => navigate('simulator')}
+          >
+            Simulator
           </button>
 
           <div className="nav-section-label">Orchestration</div>
@@ -319,6 +334,16 @@ export default function App() {
                   policies={policies}
                   templates={templates}
                   defaultTimezone={defaultTimezone}
+                  onSelectJob={(id) => void openJobDetails(id)}
+                  onRefresh={refreshAll}
+                  notify={notify}
+                />
+              )}
+              {page === 'simulator' && (
+                <SimulatorPage
+                  policies={policies}
+                  providers={providers}
+                  simulatorRuns={simulatorRuns}
                   onSelectJob={(id) => void openJobDetails(id)}
                   onRefresh={refreshAll}
                   notify={notify}

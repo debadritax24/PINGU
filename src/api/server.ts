@@ -4,6 +4,7 @@ import path from 'node:path';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { CHANNEL_ADAPTERS } from '../adapters/channelAdapters.ts';
 import { PinguDatabase } from '../db/database.ts';
 import { ProviderCircuitBreaker } from '../engine/circuitBreaker.ts';
 import { computeNextRunAfter } from '../engine/cron.ts';
@@ -637,6 +638,14 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
           error: { code: 'NOT_FOUND', message: `Provider "${providerId}" not found` },
         });
       }
+      if (CHANNEL_ADAPTERS[match.channel].getMode() === 'REAL') {
+        return reply.status(409).send({
+          error: {
+            code: 'SIMULATION_BLOCKED_IN_REAL_MODE',
+            message: `Cannot inject faults into ${match.channel} while it is in REAL mode`,
+          },
+        });
+      }
       const mode = body.mode ?? 'NORMAL';
       breaker.setSimulationMode(match.id, mode);
       return {
@@ -648,7 +657,162 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     }
   );
 
-  // 7. Inbound Provider Webhook Ingestor (provider-specific signature + replay verified)
+  // 7. Live Fallback Simulator API (uses real NotificationOrchestrator in MOCK mode only)
+  app.get('/v1/simulator/runs', async (request) => {
+    return { items: db.listSimulatorRuns(request.auth!.tenantId) };
+  });
+
+  app.post(
+    '/v1/simulator/reset',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request) => {
+      const providers = db.listProviders(request.auth!.tenantId);
+      for (const p of providers) {
+        if (CHANNEL_ADAPTERS[p.channel].getMode() !== 'REAL') {
+          breaker.setSimulationMode(p.id, 'NORMAL');
+        }
+      }
+      return { reset: true };
+    }
+  );
+
+  app.post(
+    '/v1/simulator/run',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const body = (request.body ?? {}) as {
+        scenario_id?: string;
+        policy_id?: string;
+        recipient?: RecipientInfo;
+        variables?: Record<string, string>;
+        custom_message?: string;
+      };
+      const scenario = body.scenario_id ?? 'A_EMAIL_SUCCESS';
+      const tenantId = request.auth!.tenantId;
+
+      const policies = db.listPolicies(tenantId);
+      const chosenPolicy =
+        (body.policy_id ? policies.find((p) => p.id === body.policy_id) : undefined) ??
+        policies.find((p) => p.id === 'pol_sim_email_sms_wa') ??
+        policies[0];
+
+      if (!chosenPolicy) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: 'No fallback policy available for tenant' },
+        });
+      }
+
+      // Safety guard: never run simulator if any channel in policy is in REAL mode
+      for (const step of chosenPolicy.steps) {
+        if (CHANNEL_ADAPTERS[step.channel].getMode() === 'REAL') {
+          return reply.status(409).send({
+            error: {
+              code: 'SIMULATOR_BLOCKED_IN_REAL_MODE',
+              message: `Simulator cannot run while ${step.channel} is configured in REAL mode`,
+            },
+          });
+        }
+      }
+
+      const providers = db.listProviders(tenantId);
+      const emailProv = providers.find((p) => p.channel === 'email');
+      for (const p of providers) {
+        breaker.setSimulationMode(p.id, 'NORMAL');
+      }
+
+      let recipient: RecipientInfo = {
+        email: body.recipient?.email || 'alex@sim.pingu',
+        phone_sms: body.recipient?.phone_sms || '+15550001001',
+        phone_whatsapp: body.recipient?.phone_whatsapp || '+15550001001',
+        timezone: body.recipient?.timezone || 'UTC',
+      };
+
+      if (scenario === 'B_EMAIL_FAIL_SMS_OK') {
+        recipient = { ...recipient, email: 'bounce@sim.pingu' };
+      } else if (scenario === 'C_EMAIL_SMS_FAIL_WA_OK') {
+        recipient = { ...recipient, email: 'bounce@sim.pingu', phone_sms: '+15550000002' };
+      } else if (scenario === 'D_ALL_FAIL') {
+        recipient = {
+          ...recipient,
+          email: 'bounce@sim.pingu',
+          phone_sms: '+15550000002',
+          phone_whatsapp: '+15550000001',
+        };
+      } else if (scenario === 'E_RETRY_RECOVER') {
+        recipient = { ...recipient, email: 'retry.alex@sim.pingu' };
+      } else if (scenario === 'F_UNKNOWN_OUTCOME') {
+        recipient = { ...recipient, email: 'uncertain@sim.pingu' };
+      } else if (scenario === 'G_RESTART_RECOVERY') {
+        recipient = { ...recipient, email: 'async@sim.pingu' };
+      } else if (scenario === 'H_CIRCUIT_BREAKER_RECOVERY' && emailProv) {
+        breaker.setSimulationMode(emailProv.id, 'PROVIDER_OUTAGE');
+      }
+
+      const messageOverride = body.custom_message?.trim()
+        ? {
+            email: { subject: `[SIMULATOR] ${scenario}`, body: body.custom_message.trim() },
+            sms: { body: body.custom_message.trim() },
+            whatsapp: { body: body.custom_message.trim() },
+          }
+        : undefined;
+
+      const { job } = await orchestrator.scheduleNotification({
+        tenant_id: tenantId,
+        policy_id: chosenPolicy.id,
+        template_id: messageOverride ? null : 'tpl_appointment_reminder',
+        recipient,
+        variables: {
+          customer_name: 'Simulator User',
+          event_name: `Scenario ${scenario}`,
+          date_time: new Date().toLocaleTimeString(),
+          location: 'PINGU Lab',
+          ...(body.variables ?? {}),
+        },
+        message_override: messageOverride,
+        metadata: { is_simulator: true, scenario_id: scenario },
+      });
+
+      if (scenario === 'G_RESTART_RECOVERY') {
+        setTimeout(() => {
+          void orchestrator.recoverPendingJobs();
+        }, 120);
+      }
+
+      let recoveryJobId: string | null = null;
+      if (scenario === 'H_CIRCUIT_BREAKER_RECOVERY' && emailProv) {
+        setTimeout(() => {
+          breaker.setSimulationMode(emailProv.id, 'NORMAL');
+          void orchestrator
+            .scheduleNotification({
+              tenant_id: tenantId,
+              policy_id: chosenPolicy.id,
+              template_id: 'tpl_appointment_reminder',
+              recipient: { ...recipient, email: 'recovered@sim.pingu' },
+              variables: {
+                customer_name: 'Simulator User',
+                event_name: 'Circuit Recovered Probe',
+                date_time: new Date().toLocaleTimeString(),
+                location: 'PINGU Lab',
+              },
+              metadata: { is_simulator: true, scenario_id: `${scenario}_RECOVERED` },
+            })
+            .then((r) => {
+              recoveryJobId = r.job.id;
+            });
+        }, 250);
+      }
+
+      return reply.status(202).send({
+        notification_id: job.id,
+        scenario_id: scenario,
+        policy_id: chosenPolicy.id,
+        recovery_job_id: recoveryJobId,
+        simulated: true,
+      });
+    }
+  );
+
+  // 8. Inbound Provider Webhook Ingestor (provider-specific signature + replay verified)
   app.get('/v1/webhooks/inbound/:provider', async (request, reply) => {
     const q = request.query as Record<string, string | undefined>;
     const mode = q['hub.mode'];

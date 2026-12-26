@@ -67,6 +67,7 @@ npm run build
 npm run typecheck
 npx tsc -p web/tsconfig.json --noEmit
 npm test
+npm run test:web
 ```
 
 ---

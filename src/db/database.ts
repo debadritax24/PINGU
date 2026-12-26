@@ -415,6 +415,18 @@ export class PinguDatabase {
           ['stp_apt_2', 2, 'whatsapp', 'prv_meta_wa', 1, 2, 8, 12],
         ],
       },
+      {
+        id: 'pol_sim_email_sms_wa',
+        name: 'Standard Escalation (Email -> SMS -> WhatsApp)',
+        priority: 'HIGH',
+        unackedIsFail: 1,
+        quietHours: 0,
+        steps: [
+          ['stp_sim_0', 0, 'email', 'prv_aws_ses', 1, 1, 2, 2],
+          ['stp_sim_1', 1, 'sms', 'prv_twilio_sms', 1, 1, 2, 2],
+          ['stp_sim_2', 2, 'whatsapp', 'prv_meta_wa', 1, 1, 2, 2],
+        ],
+      },
     ];
 
     const insertPolicy = this.db.prepare(
@@ -903,6 +915,18 @@ export class PinguDatabase {
     const rows = this.db
       .prepare(`SELECT * FROM notification_jobs ${where} ORDER BY created_at DESC LIMIT ?`)
       .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapJob(r));
+  }
+
+  public listSimulatorRuns(tenantId: string, limit: number = 25): NotificationJob[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notification_jobs
+         WHERE tenant_id = ? AND metadata_json LIKE '%"is_simulator":true%'
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(tenantId, Math.min(Math.max(limit, 1), 100)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapJob(r));
   }
 

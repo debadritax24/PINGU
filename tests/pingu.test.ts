@@ -937,4 +937,64 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
     assert.ok('failure_reasons' in summary);
     assert.ok('daily_volume' in summary);
   });
+
+  it('runs Live Fallback Simulator scenarios A-F via real orchestrator and blocks REAL mode injection', async () => {
+    const { app } = await createTestApp(5);
+
+    const scenarios: Array<{ id: string; expectedStatus: string; expectedChannel: string | null }> = [
+      { id: 'A_EMAIL_SUCCESS', expectedStatus: 'DELIVERED', expectedChannel: 'email' },
+      { id: 'B_EMAIL_FAIL_SMS_OK', expectedStatus: 'DELIVERED', expectedChannel: 'sms' },
+      { id: 'C_EMAIL_SMS_FAIL_WA_OK', expectedStatus: 'DELIVERED', expectedChannel: 'whatsapp' },
+      { id: 'D_ALL_FAIL', expectedStatus: 'FAILED', expectedChannel: null },
+      { id: 'E_RETRY_RECOVER', expectedStatus: 'DELIVERED', expectedChannel: 'email' },
+      { id: 'F_UNKNOWN_OUTCOME', expectedStatus: 'RECONCILIATION_REQUIRED', expectedChannel: null },
+    ];
+
+    for (const sc of scenarios) {
+      const runRes = await app.inject({
+        method: 'POST',
+        url: '/v1/simulator/run',
+        payload: { scenario_id: sc.id },
+      });
+      assert.equal(runRes.statusCode, 202);
+      const { notification_id } = runRes.json() as { notification_id: string };
+
+      await waitFor(async () => {
+        const d = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+        return d.status === sc.expectedStatus;
+      });
+
+      const detail = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+      assert.equal(detail.delivered_channel, sc.expectedChannel);
+      assert.equal(detail.metadata.is_simulator, true);
+    }
+
+    const runsRes = await app.inject({ method: 'GET', url: '/v1/simulator/runs' });
+    assert.equal(runsRes.statusCode, 200);
+    assert.equal(runsRes.json().items.length, scenarios.length);
+
+    // Safety guard: block fault injection & simulator when a channel is in REAL mode
+    const prevEmailMode = process.env['PINGU_EMAIL_MODE'];
+    process.env['PINGU_EMAIL_MODE'] = 'REAL';
+    try {
+      const simBlocked = await app.inject({
+        method: 'POST',
+        url: '/v1/providers/prv_aws_ses/simulate',
+        payload: { mode: 'PROVIDER_OUTAGE' },
+      });
+      assert.equal(simBlocked.statusCode, 409);
+      assert.equal(simBlocked.json().error.code, 'SIMULATION_BLOCKED_IN_REAL_MODE');
+
+      const runBlocked = await app.inject({
+        method: 'POST',
+        url: '/v1/simulator/run',
+        payload: { scenario_id: 'A_EMAIL_SUCCESS' },
+      });
+      assert.equal(runBlocked.statusCode, 409);
+      assert.equal(runBlocked.json().error.code, 'SIMULATOR_BLOCKED_IN_REAL_MODE');
+    } finally {
+      if (prevEmailMode === undefined) delete process.env['PINGU_EMAIL_MODE'];
+      else process.env['PINGU_EMAIL_MODE'] = prevEmailMode;
+    }
+  });
 });

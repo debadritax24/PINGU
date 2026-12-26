@@ -321,4 +321,21 @@ export const pinguApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  listSimulatorRuns: () => apiFetch<{ items: NotificationJob[] }>('/v1/simulator/runs'),
+  runSimulator: (payload: {
+    scenario_id: string;
+    policy_id?: string;
+    recipient?: NotificationJob['recipient'];
+    custom_message?: string;
+  }) =>
+    apiFetch<{ notification_id: string; scenario_id: string; policy_id: string; simulated: boolean }>(
+      '/v1/simulator/run',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  resetSimulator: () =>
+    apiFetch<{ reset: boolean }>('/v1/simulator/reset', { method: 'POST', body: '{}' }),
 };
