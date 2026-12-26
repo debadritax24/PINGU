@@ -12,7 +12,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - Additive versioned migrations (`schema_migrations`) extend `notification_jobs` with `next_retry_at`, `ack_deadline_at`, `last_error`, `lease_owner`, `lease_expires_at`, and `updated_at`, add `provider_health`, `webhook_events`, and `api_keys` tables, and enforce `UNIQUE(job_id, step_order, attempt_number)` on `delivery_attempts` safely without destroying existing data.
   - Default runtime DB: `data/pingu.db` (configurable via `PINGU_DB_PATH`).
   - Tests use `:memory:` (or temp SQLite files for restart-recovery tests).
-- **Frontend Dashboard**: React 19 + Vite 6 (`web/src/App.tsx`, `web/src/api.ts`, `web/vite.config.ts`). In development (`vite`), `/v1` and `/health` proxy to `http://localhost:3000`.
+- **Frontend Dashboard**: React 19 + Vite 6 (`web/src/App.tsx`, `web/src/api.ts`, `web/src/pages/*`, `web/src/components/UiPrimitives.tsx`, `web/vite.config.ts`). Multi-page SaaS UI with Dark Navy & Light themes, responsive sidebar, custom SVG charts driven by `/v1/analytics/summary`, policy & template builders, provider health/simulation, logs, and API key management. In development (`vite`), `/v1` and `/health` proxy to `http://localhost:3000`.
 
 ---
 

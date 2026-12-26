@@ -1,0 +1,413 @@
+import { useMemo, useState } from 'react';
+import {
+  pinguApi,
+  type Channel,
+  type FallbackPolicy,
+  type NotificationJob,
+  type NotificationTemplate,
+} from '../api.ts';
+import { EmptyState, StatusBadge } from '../components/UiPrimitives.tsx';
+
+export function NotificationsPage({
+  jobs,
+  policies,
+  templates,
+  defaultTimezone,
+  onSelectJob,
+  onRefresh,
+  notify,
+}: {
+  jobs: NotificationJob[];
+  policies: FallbackPolicy[];
+  templates: NotificationTemplate[];
+  defaultTimezone: string;
+  onSelectJob: (id: string) => void;
+  onRefresh: () => Promise<void>;
+  notify: (type: 'success' | 'error' | 'info', msg: string) => void;
+}) {
+  const [showCreate, setShowCreate] = useState(false);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [channelFilter, setChannelFilter] = useState('');
+  const [dateFilter, setDateFilter] = useState('');
+  const [page, setPage] = useState(1);
+  const pageSize = 10;
+
+  // Create form state
+  const [policyId, setPolicyId] = useState(policies[0]?.id ?? 'pol_payment_alert');
+  const [templateId, setTemplateId] = useState(templates[0]?.id ?? '');
+  const [email, setEmail] = useState('alex@example.com');
+  const [phoneSms, setPhoneSms] = useState('+919876543210');
+  const [phoneWa, setPhoneWa] = useState('+919876543210');
+  const [timezone, setTimezone] = useState(defaultTimezone || 'UTC');
+  const [optOuts, setOptOuts] = useState<Channel[]>([]);
+  const [scheduledLocal, setScheduledLocal] = useState('');
+  const [customSubject, setCustomSubject] = useState('');
+  const [customBody, setCustomBody] = useState('');
+  const [varName, setVarName] = useState('Alex');
+  const [varAmount, setVarAmount] = useState('INR 2,499');
+  const [varRef, setVarRef] = useState('INV-2026-441');
+  const [submitting, setSubmitting] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return jobs.filter((j) => {
+      if (statusFilter && j.status !== statusFilter) return false;
+      if (channelFilter && j.delivered_channel !== channelFilter) return false;
+      if (dateFilter && !j.created_at.startsWith(dateFilter)) return false;
+      if (q) {
+        const hay = `${j.id} ${j.recipient.email ?? ''} ${j.recipient.phone_sms ?? ''} ${j.recipient.phone_whatsapp ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [jobs, search, statusFilter, channelFilter, dateFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const paged = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+  const selectedTemplate = templates.find((t) => t.id === templateId);
+
+  const handleToggleOptOut = (ch: Channel) => {
+    setOptOuts((prev) => (prev.includes(ch) ? prev.filter((c) => c !== ch) : [...prev, ch]));
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      const scheduledAt = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
+      const messageOverride = customBody.trim()
+        ? {
+            email: { subject: customSubject || 'PINGU Notification', body: customBody },
+            sms: { body: customBody },
+            whatsapp: { body: customBody },
+          }
+        : undefined;
+
+      const res = await pinguApi.scheduleNotification({
+        policy_id: policyId || policies[0]?.id,
+        template_id: customBody.trim() ? null : templateId || null,
+        scheduled_at: scheduledAt,
+        recipient: {
+          email: email.trim() || undefined,
+          phone_sms: phoneSms.trim() || undefined,
+          phone_whatsapp: phoneWa.trim() || undefined,
+          timezone: timezone.trim() || 'UTC',
+          opt_outs: optOuts,
+        },
+        variables: {
+          customer_name: varName,
+          amount: varAmount,
+          reference: varRef,
+          due_date: '2026-12-30',
+          event_name: 'Scheduled Appointment',
+          date_time: 'Tomorrow 10:00 AM',
+          location: 'Main Office',
+          headline: 'System Alert',
+          details: customBody || 'Please check your account.',
+        },
+        message_override: messageOverride,
+      });
+      notify('success', `Notification ${res.notification_id} (${res.status}) created.`);
+      setShowCreate(false);
+      await onRefresh();
+      onSelectJob(res.notification_id);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div className="card">
+        <div className="section-header">
+          <h3>Notifications</h3>
+          <button className="btn" onClick={() => setShowCreate((v) => !v)}>
+            {showCreate ? 'Close Composer' : '+ Create Notification'}
+          </button>
+        </div>
+
+        {showCreate && (
+          <form
+            onSubmit={handleCreate}
+            style={{
+              background: 'var(--panel-2)',
+              border: '1px solid var(--border)',
+              borderRadius: 10,
+              padding: 16,
+              marginBottom: 18,
+            }}
+          >
+            <div className="grid-2">
+              <div>
+                <div className="form-group">
+                  <label>Fallback Policy</label>
+                  <select value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
+                    {policies.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.steps.map((s) => s.channel).join(' → ')})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label>Template (or leave blank to use custom message)</label>
+                  <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+                    <option value="">Custom Message</option>
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="row-2">
+                  <div className="form-group">
+                    <label>Email</label>
+                    <input value={email} onChange={(e) => setEmail(e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label>SMS Phone</label>
+                    <input value={phoneSms} onChange={(e) => setPhoneSms(e.target.value)} />
+                  </div>
+                </div>
+
+                <div className="row-2">
+                  <div className="form-group">
+                    <label>WhatsApp Phone</label>
+                    <input value={phoneWa} onChange={(e) => setPhoneWa(e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label>Recipient Timezone</label>
+                    <input value={timezone} onChange={(e) => setTimezone(e.target.value)} />
+                  </div>
+                </div>
+
+                <div className="form-group">
+                  <label>Channel Opt-Outs</label>
+                  <div className="checkbox-row">
+                    {(['email', 'sms', 'whatsapp'] as Channel[]).map((ch) => (
+                      <label key={ch}>
+                        <input
+                          type="checkbox"
+                          checked={optOuts.includes(ch)}
+                          onChange={() => handleToggleOptOut(ch)}
+                        />
+                        {ch}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="row-2">
+                  <div className="form-group">
+                    <label>Schedule Date/Time (empty = immediate)</label>
+                    <input
+                      type="datetime-local"
+                      value={scheduledLocal}
+                      onChange={(e) => setScheduledLocal(e.target.value)}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Customer Name Variable</label>
+                    <input value={varName} onChange={(e) => setVarName(e.target.value)} />
+                  </div>
+                </div>
+
+                <div className="row-2">
+                  <div className="form-group">
+                    <label>Amount Variable</label>
+                    <input value={varAmount} onChange={(e) => setVarAmount(e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label>Reference Variable</label>
+                    <input value={varRef} onChange={(e) => setVarRef(e.target.value)} />
+                  </div>
+                </div>
+
+                <div className="form-group">
+                  <label>Custom Subject (optional override)</label>
+                  <input
+                    placeholder="Overrides template subject"
+                    value={customSubject}
+                    onChange={(e) => setCustomSubject(e.target.value)}
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label>Custom Message Content (optional override)</label>
+                  <textarea
+                    rows={3}
+                    placeholder="Leave empty to render selected template..."
+                    value={customBody}
+                    onChange={(e) => setCustomBody(e.target.value)}
+                  />
+                </div>
+
+                {selectedTemplate && !customBody.trim() && (
+                  <div className="timeline-item" style={{ marginBottom: 12 }}>
+                    <div className="kpi-label">Template Preview</div>
+                    <div className="kpi-sub" style={{ marginTop: 4 }}>
+                      {selectedTemplate.channel_variants.email?.body ??
+                        selectedTemplate.channel_variants.sms?.body ??
+                        selectedTemplate.channel_variants.whatsapp?.body}
+                    </div>
+                  </div>
+                )}
+
+                <button className="btn" type="submit" disabled={submitting} style={{ width: '100%' }}>
+                  {submitting
+                    ? 'Submitting...'
+                    : scheduledLocal
+                      ? 'Schedule Notification'
+                      : 'Send Notification Now'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Filters */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+            gap: 10,
+            marginBottom: 14,
+          }}
+        >
+          <input
+            placeholder="Search ID, email, phone..."
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+          />
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="">All Statuses</option>
+            <option value="DELIVERED">DELIVERED</option>
+            <option value="SCHEDULED">SCHEDULED</option>
+            <option value="RETRY_WAIT">RETRY_WAIT</option>
+            <option value="AWAITING_ACK">AWAITING_ACK</option>
+            <option value="RECONCILIATION_REQUIRED">RECONCILIATION_REQUIRED</option>
+            <option value="FAILED">FAILED</option>
+            <option value="CANCELED">CANCELED</option>
+            <option value="EXPIRED">EXPIRED</option>
+          </select>
+          <select
+            value={channelFilter}
+            onChange={(e) => {
+              setChannelFilter(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="">All Delivered Channels</option>
+            <option value="whatsapp">WhatsApp</option>
+            <option value="sms">SMS</option>
+            <option value="email">Email</option>
+          </select>
+          <input
+            type="date"
+            value={dateFilter}
+            onChange={(e) => {
+              setDateFilter(e.target.value);
+              setPage(1);
+            }}
+          />
+        </div>
+
+        {paged.length === 0 ? (
+          <EmptyState message="No notifications match your current filters." />
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Recipient</th>
+                  <th>Status</th>
+                  <th>Delivered Via</th>
+                  <th>Step</th>
+                  <th>Scheduled</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {paged.map((j) => (
+                  <tr key={j.id} className="clickable" onClick={() => onSelectJob(j.id)}>
+                    <td className="mono">{j.id}</td>
+                    <td>{j.recipient.email ?? j.recipient.phone_sms ?? j.recipient.phone_whatsapp ?? '—'}</td>
+                    <td>
+                      <StatusBadge status={j.status} />
+                    </td>
+                    <td>{j.delivered_channel ? j.delivered_channel.toUpperCase() : '—'}</td>
+                    <td>#{j.current_step_index + 1}</td>
+                    <td>{new Date(j.scheduled_at).toLocaleString()}</td>
+                    <td>
+                      {(j.status === 'SCHEDULED' || j.status === 'QUEUED' || j.status === 'RETRY_WAIT') && (
+                        <button
+                          className="btn btn-sm btn-danger"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void pinguApi
+                              .cancelNotification(j.id)
+                              .then(() => {
+                                notify('info', `Canceled ${j.id}`);
+                                return onRefresh();
+                              })
+                              .catch((err) => notify('error', err instanceof Error ? err.message : String(err)));
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14 }}>
+          <span className="kpi-sub">
+            Showing {paged.length} of {filtered.length} notifications
+          </span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              className="btn btn-sm btn-ghost"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              Previous
+            </button>
+            <span className="kpi-sub" style={{ alignSelf: 'center' }}>
+              Page {page} / {totalPages}
+            </span>
+            <button
+              className="btn btn-sm btn-ghost"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

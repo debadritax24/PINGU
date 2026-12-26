@@ -179,6 +179,19 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     }
   );
 
+  app.get('/v1/tenant', async (request, reply) => {
+    const t = db.getTenant(request.auth!.tenantId);
+    if (!t) {
+      return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Tenant not found' } });
+    }
+    return {
+      id: t.id,
+      name: t.name,
+      webhook_url: t.webhook_url,
+      created_at: t.created_at,
+    };
+  });
+
   app.put(
     '/v1/tenant/webhook',
     { preHandler: requireRole(['ADMIN']) },
@@ -398,6 +411,51 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     }
   );
 
+  app.patch(
+    '/v1/policies/:id',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as {
+        name?: string;
+        priority?: PolicyPriority;
+        treat_unacked_as_failure?: boolean;
+        respect_quiet_hours?: boolean;
+        steps?: Array<{
+          channel: Channel;
+          provider_config_id?: string;
+          max_retries: number;
+          base_delay_sec: number;
+          max_backoff_sec: number;
+          ack_timeout_sec: number;
+        }>;
+      };
+      const updated = db.updatePolicy(id, request.auth!.tenantId, body);
+      if (!updated) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Policy not found' } });
+      }
+      return updated;
+    }
+  );
+
+  app.delete(
+    '/v1/policies/:id',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const res = db.deletePolicy(id, request.auth!.tenantId);
+      if (res.inUse) {
+        return reply.status(409).send({
+          error: { code: 'STATE_CONFLICT', message: 'Policy is referenced by existing notifications or schedules' },
+        });
+      }
+      if (!res.deleted) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Policy not found' } });
+      }
+      return { id, deleted: true };
+    }
+  );
+
   // 3. Templates API
   app.get('/v1/templates', async (request) => {
     return { items: db.listTemplates(request.auth!.tenantId) };
@@ -424,6 +482,42 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
         channel_variants: body.channel_variants,
       });
       return reply.status(201).send(created);
+    }
+  );
+
+  app.patch(
+    '/v1/templates/:id',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = (request.body ?? {}) as {
+        name?: string;
+        slug?: string;
+        channel_variants?: Record<string, { subject?: string; body: string; provider_template_id?: string }>;
+      };
+      const updated = db.updateTemplate(id, request.auth!.tenantId, body);
+      if (!updated) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Template not found' } });
+      }
+      return updated;
+    }
+  );
+
+  app.delete(
+    '/v1/templates/:id',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const res = db.deleteTemplate(id, request.auth!.tenantId);
+      if (res.inUse) {
+        return reply.status(409).send({
+          error: { code: 'STATE_CONFLICT', message: 'Template is referenced by existing notifications' },
+        });
+      }
+      if (!res.deleted) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Template not found' } });
+      }
+      return { id, deleted: true };
     }
   );
 

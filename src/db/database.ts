@@ -664,6 +664,99 @@ export class PinguDatabase {
     return this.getPolicy(policyId)!;
   }
 
+  public updatePolicy(
+    policyId: string,
+    tenantId: string,
+    input: {
+      name?: string;
+      priority?: PolicyPriority;
+      treat_unacked_as_failure?: boolean;
+      respect_quiet_hours?: boolean;
+      steps?: Array<{
+        channel: Channel;
+        provider_config_id?: string;
+        max_retries: number;
+        base_delay_sec: number;
+        max_backoff_sec: number;
+        ack_timeout_sec: number;
+      }>;
+    }
+  ): FallbackPolicy | null {
+    const existing = this.getPolicy(policyId);
+    if (!existing || existing.tenant_id !== tenantId) return null;
+    const providers = this.listProviders(tenantId);
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `UPDATE fallback_policies
+           SET name = ?, priority = ?, treat_unacked_as_failure = ?, respect_quiet_hours = ?
+           WHERE id = ? AND tenant_id = ?`
+        )
+        .run(
+          input.name ?? existing.name,
+          input.priority ?? existing.priority,
+          (input.treat_unacked_as_failure ?? existing.treat_unacked_as_failure) ? 1 : 0,
+          (input.respect_quiet_hours ?? existing.respect_quiet_hours) ? 1 : 0,
+          policyId,
+          tenantId
+        );
+
+      if (input.steps && input.steps.length > 0) {
+        this.db.prepare('DELETE FROM fallback_policy_steps WHERE policy_id = ?').run(policyId);
+        const insertStep = this.db.prepare(
+          `INSERT INTO fallback_policy_steps
+           (id, policy_id, step_order, channel, provider_config_id, max_retries, base_delay_sec, max_backoff_sec, ack_timeout_sec)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        input.steps.forEach((step, idx) => {
+          const providerId =
+            step.provider_config_id ?? providers.find((p) => p.channel === step.channel)?.id;
+          if (!providerId) {
+            throw new Error(`No provider configured for channel ${step.channel}`);
+          }
+          insertStep.run(
+            `stp_${crypto.randomBytes(6).toString('hex')}`,
+            policyId,
+            idx,
+            step.channel,
+            providerId,
+            step.max_retries,
+            step.base_delay_sec,
+            step.max_backoff_sec,
+            step.ack_timeout_sec
+          );
+        });
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getPolicy(policyId)!;
+  }
+
+  public deletePolicy(policyId: string, tenantId: string): { deleted: boolean; inUse?: boolean } {
+    const existing = this.getPolicy(policyId);
+    if (!existing || existing.tenant_id !== tenantId) return { deleted: false };
+    const refs = (
+      this.db
+        .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE policy_id = ?')
+        .get(policyId) as { count: number }
+    ).count;
+    const schedRefs = (
+      this.db
+        .prepare('SELECT COUNT(*) as count FROM recurring_schedules WHERE policy_id = ?')
+        .get(policyId) as { count: number }
+    ).count;
+    if (refs > 0 || schedRefs > 0) {
+      return { deleted: false, inUse: true };
+    }
+    this.db.prepare('DELETE FROM fallback_policies WHERE id = ? AND tenant_id = ?').run(policyId, tenantId);
+    return { deleted: true };
+  }
+
   public listTemplates(tenantId: string = DEFAULT_TENANT_ID): NotificationTemplate[] {
     const rows = this.db
       .prepare('SELECT * FROM notification_templates WHERE tenant_id = ? ORDER BY created_at ASC')
@@ -725,6 +818,46 @@ export class PinguDatabase {
       )
       .run(id, tenantId, input.slug, input.name, JSON.stringify(input.channel_variants), now);
     return this.getTemplate(id)!;
+  }
+
+  public updateTemplate(
+    templateId: string,
+    tenantId: string,
+    input: {
+      name?: string;
+      slug?: string;
+      channel_variants?: NotificationTemplate['channel_variants'];
+    }
+  ): NotificationTemplate | null {
+    const existing = this.getTemplate(templateId);
+    if (!existing || existing.tenant_id !== tenantId) return null;
+    this.db
+      .prepare(
+        `UPDATE notification_templates
+         SET name = ?, slug = ?, channel_variants_json = ?
+         WHERE id = ? AND tenant_id = ?`
+      )
+      .run(
+        input.name ?? existing.name,
+        input.slug ?? existing.slug,
+        JSON.stringify(input.channel_variants ?? existing.channel_variants),
+        templateId,
+        tenantId
+      );
+    return this.getTemplate(templateId)!;
+  }
+
+  public deleteTemplate(templateId: string, tenantId: string): { deleted: boolean; inUse?: boolean } {
+    const existing = this.getTemplate(templateId);
+    if (!existing || existing.tenant_id !== tenantId) return { deleted: false };
+    const refs = (
+      this.db
+        .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE template_id = ?')
+        .get(templateId) as { count: number }
+    ).count;
+    if (refs > 0) return { deleted: false, inUse: true };
+    this.db.prepare('DELETE FROM notification_templates WHERE id = ? AND tenant_id = ?').run(templateId, tenantId);
+    return { deleted: true };
   }
 
   public getJobByIdempotency(tenantId: string, key: string): NotificationJob | undefined {
@@ -1373,6 +1506,64 @@ export class PinguDatabase {
     const fallbackRecoveryRate =
       deliveredCount > 0 ? Number(((fallbackRescued / deliveredCount) * 100).toFixed(2)) : 0;
 
+    const avgLatencyRow = this.db
+      .prepare(
+        `SELECT AVG(a.latency_ms) as avg_ms, COUNT(*) as total_attempts,
+                SUM(CASE WHEN a.attempt_number > 1 OR a.status = 'RETRY_SCHEDULED' THEN 1 ELSE 0 END) as retry_attempts
+         FROM delivery_attempts a
+         JOIN notification_jobs j ON j.id = a.job_id
+         WHERE j.tenant_id = ?`
+      )
+      .get(tenantId) as { avg_ms: number | null; total_attempts: number; retry_attempts: number | null };
+
+    const channelAttemptRows = this.db
+      .prepare(
+        `SELECT a.channel,
+                COUNT(*) as total,
+                SUM(CASE WHEN a.status IN ('DELIVERED', 'LATE_DELIVERED') THEN 1 ELSE 0 END) as delivered,
+                SUM(CASE WHEN a.status IN ('FAILED', 'TIMED_OUT') THEN 1 ELSE 0 END) as failed
+         FROM delivery_attempts a
+         JOIN notification_jobs j ON j.id = a.job_id
+         WHERE j.tenant_id = ?
+         GROUP BY a.channel`
+      )
+      .all(tenantId) as Array<{ channel: Channel; total: number; delivered: number; failed: number }>;
+
+    const channelStats: Record<Channel, { total: number; delivered: number; failed: number }> = {
+      whatsapp: { total: 0, delivered: 0, failed: 0 },
+      sms: { total: 0, delivered: 0, failed: 0 },
+      email: { total: 0, delivered: 0, failed: 0 },
+    };
+    for (const r of channelAttemptRows) {
+      channelStats[r.channel] = { total: r.total, delivered: r.delivered, failed: r.failed };
+    }
+
+    const failureReasonRows = this.db
+      .prepare(
+        `SELECT a.error_code as reason, COUNT(*) as count
+         FROM delivery_attempts a
+         JOIN notification_jobs j ON j.id = a.job_id
+         WHERE j.tenant_id = ? AND a.error_code IS NOT NULL
+         GROUP BY a.error_code
+         ORDER BY count DESC
+         LIMIT 8`
+      )
+      .all(tenantId) as Array<{ reason: string; count: number }>;
+
+    const dailyRows = this.db
+      .prepare(
+        `SELECT substr(created_at, 1, 10) as day,
+                COUNT(*) as total,
+                SUM(CASE WHEN status = 'DELIVERED' THEN 1 ELSE 0 END) as delivered,
+                SUM(CASE WHEN status IN ('FAILED', 'EXPIRED') THEN 1 ELSE 0 END) as failed
+         FROM notification_jobs
+         WHERE tenant_id = ?
+         GROUP BY day
+         ORDER BY day ASC
+         LIMIT 14`
+      )
+      .all(tenantId) as Array<{ day: string; total: number; delivered: number; failed: number }>;
+
     return {
       total_jobs: totalJobs,
       by_status: byStatus,
@@ -1381,7 +1572,13 @@ export class PinguDatabase {
       fallback_rescued_count: fallbackRescued,
       delivery_success_rate_pct: deliveryRate,
       fallback_recovery_rate_pct: fallbackRecoveryRate,
+      avg_delivery_ms: avgLatencyRow.avg_ms ? Math.round(avgLatencyRow.avg_ms) : 0,
+      total_attempts: avgLatencyRow.total_attempts ?? 0,
+      retry_attempts: avgLatencyRow.retry_attempts ?? 0,
       delivered_by_channel: deliveredByChannel,
+      channel_stats: channelStats,
+      failure_reasons: failureReasonRows,
+      daily_volume: dailyRows,
     };
   }
 

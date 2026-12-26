@@ -871,4 +871,70 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
       }
     }
   });
+
+  it('supports policy & template CRUD and enriched analytics summary', async () => {
+    const { app } = await createTestApp();
+
+    // Tenant endpoint (redacted secret)
+    const tenantRes = await app.inject({ method: 'GET', url: '/v1/tenant' });
+    assert.equal(tenantRes.statusCode, 200);
+    assert.equal(tenantRes.json().webhook_secret, undefined);
+
+    // Policy create -> patch -> delete
+    const polCreate = await app.inject({
+      method: 'POST',
+      url: '/v1/policies',
+      payload: {
+        name: 'Temp Policy',
+        priority: 'LOW',
+        steps: [{ channel: 'email', max_retries: 1, base_delay_sec: 2, max_backoff_sec: 5, ack_timeout_sec: 10 }],
+      },
+    });
+    assert.equal(polCreate.statusCode, 201);
+    const polId = polCreate.json().id as string;
+
+    const polPatch = await app.inject({
+      method: 'PATCH',
+      url: `/v1/policies/${polId}`,
+      payload: { name: 'Updated Policy', priority: 'HIGH' },
+    });
+    assert.equal(polPatch.statusCode, 200);
+    assert.equal(polPatch.json().name, 'Updated Policy');
+
+    const polDel = await app.inject({ method: 'DELETE', url: `/v1/policies/${polId}` });
+    assert.equal(polDel.statusCode, 200);
+
+    // Template create -> patch -> delete
+    const tplCreate = await app.inject({
+      method: 'POST',
+      url: '/v1/templates',
+      payload: {
+        slug: 'temp_slug',
+        name: 'Temp Template',
+        channel_variants: { email: { subject: 'Sub', body: 'Body' } },
+      },
+    });
+    assert.equal(tplCreate.statusCode, 201);
+    const tplId = tplCreate.json().id as string;
+
+    const tplPatch = await app.inject({
+      method: 'PATCH',
+      url: `/v1/templates/${tplId}`,
+      payload: { name: 'Renamed Template' },
+    });
+    assert.equal(tplPatch.statusCode, 200);
+    assert.equal(tplPatch.json().name, 'Renamed Template');
+
+    const tplDel = await app.inject({ method: 'DELETE', url: `/v1/templates/${tplId}` });
+    assert.equal(tplDel.statusCode, 200);
+
+    // Enriched analytics summary
+    const summaryRes = await app.inject({ method: 'GET', url: '/v1/analytics/summary' });
+    assert.equal(summaryRes.statusCode, 200);
+    const summary = summaryRes.json();
+    assert.ok('avg_delivery_ms' in summary);
+    assert.ok('channel_stats' in summary);
+    assert.ok('failure_reasons' in summary);
+    assert.ok('daily_volume' in summary);
+  });
 });
