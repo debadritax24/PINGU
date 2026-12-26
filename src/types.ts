@@ -36,6 +36,8 @@ export type PolicyPriority = 'CRITICAL' | 'HIGH' | 'NORMAL' | 'LOW';
 
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
 
+export type ProviderMode = 'MOCK' | 'REAL' | 'DISABLED';
+
 export type SimulationMode =
   | 'NORMAL'
   | 'TRANSIENT_ERROR'
@@ -213,6 +215,8 @@ export interface ProviderHealthStatus {
   provider_config_id: string;
   provider_name: string;
   channel: Channel;
+  provider_mode: ProviderMode;
+  configured: boolean;
   circuit_state: CircuitState;
   simulation_mode: SimulationMode;
   consecutive_failures: number;

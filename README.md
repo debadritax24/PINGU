@@ -37,6 +37,9 @@ Without an automated mechanism to detect delivery failures and seamlessly switch
 - **Node.js `v22+` / `v26+`** (tested on `v26.13.1`, uses built-in `node:sqlite` and `node:test`)
 - **npm**
 
+### Environment Configuration
+Copy [.env.example](./.env.example) to `.env` (or export variables in your shell). By default, all channels run in `MOCK` mode (`PINGU_EMAIL_MODE=MOCK`, `PINGU_SMS_MODE=MOCK`, `PINGU_WHATSAPP_MODE=MOCK`) so no paid provider credentials are required for local testing. See [docs/PROVIDER_INTEGRATIONS.md](./docs/PROVIDER_INTEGRATIONS.md) for configuring **Resend**, **Twilio**, and **Meta WhatsApp Cloud API** in `REAL` mode.
+
 ### Install & Build
 ```bash
 npm install
@@ -113,6 +116,7 @@ You can test end-to-end fallback behavior directly from the dashboard (`http://l
 | Document | Purpose | Link |
 | :--- | :--- | :--- |
 | **Project Memory** | Architectural decisions, conventions, seed IDs, and gotchas | [MEMORY.md](./MEMORY.md) |
+| **Provider Integrations** | Resend, Twilio, Meta WhatsApp setup, modes, and webhook verification | [docs/PROVIDER_INTEGRATIONS.md](./docs/PROVIDER_INTEGRATIONS.md) |
 | **Product Requirements (PRD)** | Personas, user stories, functional & non-functional requirements, KPIs | [docs/PRD.md](./docs/PRD.md) |
 | **System Architecture** | High-level architecture, component design, state machine, sequence flows | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) |
 | **Fallback & Retry Engine Spec** | Failure taxonomy, retry matrix, fallback algorithm, channel rules, edge cases | [docs/FALLBACK_ENGINE_SPEC.md](./docs/FALLBACK_ENGINE_SPEC.md) |

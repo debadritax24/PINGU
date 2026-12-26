@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { getMetaWhatsAppConfig, getResendConfig, getTwilioConfig } from '../adapters/providerConfig.ts';
+import { verifyResendSvixSignature } from '../adapters/resendAdapter.ts';
+import { verifyTwilioSignature } from '../adapters/twilioAdapter.ts';
 import type { PinguDatabase } from '../db/database.ts';
 import type { ApiKeyRole, AuthContext } from '../types.ts';
 
 declare module 'fastify' {
   interface FastifyRequest {
     auth?: AuthContext;
+    rawBody?: string;
   }
 }
 
@@ -110,12 +114,54 @@ export function verifyInboundWebhookSignature(
   rawBody: string,
   secretOverride?: string | null
 ): { ok: boolean; reason?: string } {
+  const lowerProv = provider.toLowerCase();
+
+  // Provider-specific verification: Resend (Svix HMAC-SHA256)
+  if (lowerProv === 'resend' || lowerProv === 'aws_ses' || request.headers['svix-signature']) {
+    const resendSecret = secretOverride ?? getResendConfig().webhookSecret;
+    if (resendSecret && request.headers['svix-signature']) {
+      return verifyResendSvixSignature(
+        request.headers as Record<string, string | string[] | undefined>,
+        rawBody,
+        resendSecret
+      );
+    }
+    if (resendSecret && !request.headers['x-pingu-webhook-signature']) {
+      return { ok: false, reason: 'Missing svix-signature header for Resend webhook' };
+    }
+  }
+
+  // Provider-specific verification: Twilio (X-Twilio-Signature HMAC-SHA1)
+  if (lowerProv === 'twilio' || request.headers['x-twilio-signature']) {
+    const twilioToken = secretOverride ?? getTwilioConfig().authToken;
+    const twilioSig = request.headers['x-twilio-signature'];
+    if (twilioToken && typeof twilioSig === 'string') {
+      const proto = (request.headers['x-forwarded-proto'] as string | undefined) ?? 'https';
+      const host = (request.headers['host'] as string | undefined) ?? 'localhost';
+      const fullUrl = `${proto}://${host}${request.url}`;
+      return verifyTwilioSignature(
+        fullUrl,
+        (request.body ?? {}) as Record<string, unknown>,
+        twilioToken,
+        twilioSig
+      );
+    }
+    if (twilioToken && !request.headers['x-pingu-webhook-signature']) {
+      return { ok: false, reason: 'Missing X-Twilio-Signature header' };
+    }
+  }
+
   const sigHeader =
     (request.headers['x-pingu-webhook-signature'] as string | undefined) ??
     (request.headers['x-hub-signature-256'] as string | undefined);
 
   const envKey = `PINGU_WEBHOOK_SECRET_${provider.toUpperCase()}`;
-  const secret = secretOverride ?? process.env[envKey] ?? process.env['PINGU_WEBHOOK_SECRET'];
+  const metaSecret =
+    lowerProv === 'meta_wa' || lowerProv === 'whatsapp'
+      ? getMetaWhatsAppConfig().appSecret || undefined
+      : undefined;
+  const secret =
+    secretOverride ?? metaSecret ?? process.env[envKey] ?? process.env['PINGU_WEBHOOK_SECRET'];
 
   // If neither secret nor signature header is configured, allow local simulated webhooks
   // unless PINGU_STRICT_WEBHOOK_SIG=true.

@@ -5,16 +5,23 @@ import type {
   FailureClass,
   NotificationPayload,
   NotificationTemplate,
+  ProviderMode,
   RecipientInfo,
   SimulationMode,
 } from '../types.ts';
+import { ResendEmailAdapter } from './resendAdapter.ts';
+import { TwilioSmsAdapter } from './twilioAdapter.ts';
+import { MetaWhatsAppAdapter } from './whatsappAdapter.ts';
 
 export interface RenderedChannelMessage {
   channel: Channel;
   to: string;
   subject?: string;
   body: string;
+  html?: string;
   providerTemplateId?: string;
+  templateParams?: string[];
+  language?: string;
 }
 
 export type AdapterSendOutcome =
@@ -46,6 +53,7 @@ export interface NormalizedWebhookReceipt {
 
 export interface ChannelAdapter {
   readonly channel: Channel;
+  getMode(): ProviderMode;
   getContact(recipient: RecipientInfo): string | undefined;
   validateContact(contact: string): { valid: boolean; reason?: string };
   renderPayload(
@@ -56,7 +64,8 @@ export interface ChannelAdapter {
   send(
     message: RenderedChannelMessage,
     simulationMode: SimulationMode,
-    attemptNumber: number
+    attemptNumber: number,
+    idempotencyKey?: string
   ): Promise<AdapterSendOutcome>;
   parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt;
 }
@@ -96,6 +105,10 @@ class BaseSimulatedAdapter implements ChannelAdapter {
   constructor(channel: Channel, msgPrefix: string) {
     this.channel = channel;
     this.msgPrefix = msgPrefix;
+  }
+
+  public getMode(): ProviderMode {
+    return 'MOCK';
   }
 
   public getContact(recipient: RecipientInfo): string | undefined {
@@ -281,7 +294,35 @@ class BaseSimulatedAdapter implements ChannelAdapter {
 }
 
 export const CHANNEL_ADAPTERS: Record<Channel, ChannelAdapter> = {
-  whatsapp: new BaseSimulatedAdapter('whatsapp', 'wa'),
-  sms: new BaseSimulatedAdapter('sms', 'sm'),
-  email: new BaseSimulatedAdapter('email', 'em'),
+  whatsapp: new MetaWhatsAppAdapter(new BaseSimulatedAdapter('whatsapp', 'wa')),
+  sms: new TwilioSmsAdapter(new BaseSimulatedAdapter('sms', 'sm')),
+  email: new ResendEmailAdapter(new BaseSimulatedAdapter('email', 'em')),
 };
+
+export function extractProviderMessageId(body: Record<string, unknown>): string {
+  if (typeof body['provider_msg_id'] === 'string' && body['provider_msg_id']) {
+    return body['provider_msg_id'];
+  }
+  if (typeof body['MessageSid'] === 'string' && body['MessageSid']) {
+    return body['MessageSid'];
+  }
+  const data = body['data'];
+  if (data && typeof data === 'object' && typeof (data as Record<string, unknown>)['email_id'] === 'string') {
+    return String((data as Record<string, unknown>)['email_id']);
+  }
+  const entry = body['entry'];
+  if (Array.isArray(entry) && entry[0] && typeof entry[0] === 'object') {
+    const changes = (entry[0] as Record<string, unknown>)['changes'];
+    if (Array.isArray(changes) && changes[0] && typeof changes[0] === 'object') {
+      const val = (changes[0] as Record<string, unknown>)['value'];
+      if (val && typeof val === 'object') {
+        const statuses = (val as Record<string, unknown>)['statuses'];
+        if (Array.isArray(statuses) && statuses[0] && typeof statuses[0] === 'object') {
+          const id = (statuses[0] as Record<string, unknown>)['id'];
+          if (typeof id === 'string' && id) return id;
+        }
+      }
+    }
+  }
+  return '';
+}

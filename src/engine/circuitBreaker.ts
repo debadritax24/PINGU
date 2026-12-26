@@ -1,3 +1,4 @@
+import { validateChannelProviderConfig } from '../adapters/providerConfig.ts';
 import type { PinguDatabase } from '../db/database.ts';
 import type {
   ProviderConfig,
@@ -154,11 +155,14 @@ export class ProviderCircuitBreaker {
       const errorRate =
         rec.outcomes.length > 0 ? Number((failures / rec.outcomes.length).toFixed(2)) : 0;
       const openedAtMs = rec.opened_at ? new Date(rec.opened_at).getTime() : null;
+      const cfgStatus = validateChannelProviderConfig(p.channel);
 
       return {
         provider_config_id: p.id,
         provider_name: p.provider_name,
         channel: p.channel,
+        provider_mode: cfgStatus.mode,
+        configured: cfgStatus.valid,
         circuit_state: rec.simulation_mode === 'PROVIDER_OUTAGE' ? 'OPEN' : rec.circuit_state,
         simulation_mode: rec.simulation_mode,
         consecutive_failures: rec.consecutive_failures,

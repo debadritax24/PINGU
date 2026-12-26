@@ -31,8 +31,14 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - Per-tenant sliding-window rate limiter (`TenantRateLimiter`, default `120` req/min via `PINGU_RATE_LIMIT_MAX`) and `256 KB` Fastify `bodyLimit`.
   - Inbound webhooks support `crypto.timingSafeEqual` HMAC-SHA256 verification (`X-PINGU-Webhook-Signature` / `X-Hub-Signature-256`) and `±300s` replay timestamp checks (`X-PINGU-Timestamp`) when `PINGU_WEBHOOK_SECRET(_<PROVIDER>)` or a signature header is present.
 - **Duplicate Webhook Protection**: Inbound webhooks are deduplicated via `webhook_events` (`UNIQUE(provider_name, external_event_id)`).
+- **Channel Adapters (`src/adapters/`)**:
+  - `ChannelAdapter` supports three explicit execution modes (`MOCK` | `REAL` | `DISABLED`) via `PINGU_EMAIL_MODE`, `PINGU_SMS_MODE`, `PINGU_WHATSAPP_MODE` (`src/adapters/providerConfig.ts`). `REAL` never silently falls back to `MOCK`.
+  - **Email:** `ResendEmailAdapter` (`src/adapters/resendAdapter.ts`) calling Resend REST API + Svix HMAC-SHA256 webhook verification.
+  - **SMS:** `TwilioSmsAdapter` (`src/adapters/twilioAdapter.ts`) calling Twilio Messages REST API + `X-Twilio-Signature` HMAC-SHA1 & `application/x-www-form-urlencoded` parsing.
+  - **WhatsApp:** `MetaWhatsAppAdapter` (`src/adapters/whatsappAdapter.ts`) calling Meta Graph API v21.0 + `X-Hub-Signature-256` & `hub.challenge` verification.
+  - Raw request bodies are preserved in `request.rawBody` for `/v1/webhooks/inbound/*` (`src/api/server.ts`) and `extractProviderMessageId` correlates native Resend, Twilio, and Meta IDs.
 - **Simulation & Fault-Injection Hooks (`src/adapters/channelAdapters.ts`)**:
-  - Provider simulation modes via `POST /v1/providers/:providerId/simulate`: `NORMAL`, `TRANSIENT_ERROR`, `PROVIDER_OUTAGE`, `PERMANENT_ERROR`, `ASYNC_TIMEOUT`.
+  - Provider simulation modes via `POST /v1/providers/:providerId/simulate`: `NORMAL`, `TRANSIENT_ERROR`, `PROVIDER_OUTAGE`, `PERMANENT_ERROR`, `ASYNC_TIMEOUT`, `UNCERTAIN_TIMEOUT`.
   - Deterministic contact-pattern rules for repeatable tests/demos:
     - `*nowhatsapp*`, `*0001`, or WhatsApp ending in `1111` → `131026` (`PERMANENT_RECIPIENT`).
     - `*bounce*` or `*0002` → `550_5_1_1` / `CARRIER_UNREACHABLE` (`PERMANENT_RECIPIENT`).

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { CHANNEL_ADAPTERS } from '../adapters/channelAdapters.ts';
+import { CHANNEL_ADAPTERS, extractProviderMessageId } from '../adapters/channelAdapters.ts';
 import type { PinguDatabase } from '../db/database.ts';
 import { DEFAULT_TENANT_ID } from '../db/database.ts';
 import type {
@@ -556,11 +556,11 @@ export class NotificationOrchestrator {
 
         // 3. Render payload & dispatch
         const attemptNumber = retryCount + 1;
+        const attemptId = `att_${crypto.randomBytes(6).toString('hex')}`;
         const message = adapter.renderPayload(job.recipient, job.payload, template);
         const simMode = this.breaker.getSimulationMode(step.provider_config_id);
-        const result = await adapter.send(message, simMode, attemptNumber);
-
-        const attemptId = `att_${crypto.randomBytes(6).toString('hex')}`;
+        const adapterMode = adapter.getMode();
+        const result = await adapter.send(message, simMode, attemptNumber, attemptId);
 
         if (result.outcome === 'DELIVERED_SYNC') {
           this.breaker.recordSuccess(step.provider_config_id);
@@ -599,6 +599,7 @@ export class NotificationOrchestrator {
             channel,
             details: {
               provider: step.provider_name,
+              provider_mode: adapterMode,
               provider_msg_id: result.providerMsgId,
               attempt_number: attemptNumber,
               latency_ms: result.latencyMs,
@@ -650,6 +651,7 @@ export class NotificationOrchestrator {
             channel,
             details: {
               provider: step.provider_name,
+              provider_mode: adapterMode,
               provider_msg_id: result.providerMsgId,
               ack_timeout_sec: step.ack_timeout_sec,
               ack_deadline_at: ackDeadlineIso,
@@ -846,9 +848,9 @@ export class NotificationOrchestrator {
     providerName: string,
     body: Record<string, unknown>
   ): Promise<{ matched: boolean; job_id?: string; action: string }> {
-    const providerMsgId = String(body['provider_msg_id'] ?? '');
+    const providerMsgId = extractProviderMessageId(body);
     if (!providerMsgId) {
-      const err = new Error('Missing provider_msg_id in webhook payload');
+      const err = new Error('Missing provider message ID in webhook payload');
       (err as Error & { code: string; statusCode: number }).code = 'INVALID_REQUEST';
       (err as Error & { code: string; statusCode: number }).statusCode = 400;
       throw err;

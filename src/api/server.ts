@@ -59,6 +59,31 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
   });
   await app.register(cors, { origin: true });
 
+  // Preserve raw body for webhook signature verification (Svix, Twilio, Meta)
+  app.addHook('preParsing', async (request, _reply, payload) => {
+    if (!request.url.startsWith('/v1/webhooks/inbound/')) {
+      return payload;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of payload) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawBuffer = Buffer.concat(chunks);
+    request.rawBody = rawBuffer.toString('utf8');
+    const { Readable } = await import('node:stream');
+    return Readable.from(rawBuffer);
+  });
+
+  // Support application/x-www-form-urlencoded for Twilio status callbacks
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
+    const params = new URLSearchParams(body as string);
+    const obj: Record<string, string> = {};
+    for (const [k, v] of params.entries()) {
+      obj[k] = v;
+    }
+    done(null, obj);
+  });
+
   // Serve built React dashboard if present
   const webDistDir = path.resolve(process.cwd(), 'dist', 'web');
   if (fs.existsSync(webDistDir)) {
@@ -529,11 +554,26 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     }
   );
 
-  // 7. Inbound Provider Webhook Ingestor (HMAC signature + replay verified)
+  // 7. Inbound Provider Webhook Ingestor (provider-specific signature + replay verified)
+  app.get('/v1/webhooks/inbound/:provider', async (request, reply) => {
+    const q = request.query as Record<string, string | undefined>;
+    const mode = q['hub.mode'];
+    const token = q['hub.verify_token'];
+    const challenge = q['hub.challenge'];
+    const expectedToken = (process.env['META_WA_VERIFY_TOKEN'] ?? '').trim();
+
+    if (mode === 'subscribe' && challenge && (!expectedToken || token === expectedToken)) {
+      return reply.type('text/plain').send(challenge);
+    }
+    return reply.status(403).send({
+      error: { code: 'FORBIDDEN', message: 'Webhook verification challenge failed' },
+    });
+  });
+
   app.post('/v1/webhooks/inbound/:provider', async (request, reply) => {
     const { provider } = request.params as { provider: string };
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const rawBody = JSON.stringify(body);
+    const rawBody = request.rawBody ?? JSON.stringify(body);
     const sigCheck = verifyInboundWebhookSignature(request, provider, rawBody);
     if (!sigCheck.ok) {
       return reply.status(401).send({
