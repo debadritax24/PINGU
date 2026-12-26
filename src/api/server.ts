@@ -50,7 +50,7 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
   });
 
   const rateLimiter = new TenantRateLimiter(
-    options.rateLimitMax ?? Number(process.env['PINGU_RATE_LIMIT_MAX'] ?? 120),
+    options.rateLimitMax ?? Number(process.env['PINGU_RATE_LIMIT_MAX'] ?? 600),
     60_000
   );
 

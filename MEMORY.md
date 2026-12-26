@@ -28,7 +28,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
 - **Security (`src/api/security.ts`, `src/api/server.ts`)**:
   - All `/v1/*` routes (except `/v1/webhooks/inbound/:provider`) require `Authorization: Bearer <API_KEY>` (or `X-API-Key`) validated against SHA-256 `api_keys.key_hash` with `ADMIN`, `DEVELOPER`, and `VIEWER` RBAC roles and strict tenant isolation (`request.auth.tenantId`).
   - Default seeded dev key: `pingu_dev_key` (`ADMIN`, `ten_default_pingu`, rejected in `NODE_ENV=production` unless `PINGU_ALLOW_DEV_KEY=true`); frontend `web/src/api.ts` sends `localStorage.getItem('pingu_api_key') || 'pingu_dev_key'`.
-  - Per-tenant sliding-window rate limiter (`TenantRateLimiter`, default `120` req/min via `PINGU_RATE_LIMIT_MAX`) and `256 KB` Fastify `bodyLimit`.
+  - Per-tenant sliding-window rate limiter (`TenantRateLimiter`, default `600` req/min via `PINGU_RATE_LIMIT_MAX`) and `256 KB` Fastify `bodyLimit`.
   - Inbound webhooks support `crypto.timingSafeEqual` HMAC-SHA256 verification (`X-PINGU-Webhook-Signature` / `X-Hub-Signature-256`) and `±300s` replay timestamp checks (`X-PINGU-Timestamp`) when `PINGU_WEBHOOK_SECRET(_<PROVIDER>)` or a signature header is present.
 - **Duplicate Webhook Protection**: Inbound webhooks are deduplicated via `webhook_events` (`UNIQUE(provider_name, external_event_id)`).
 - **Channel Adapters (`src/adapters/`)**:

@@ -14,6 +14,7 @@ import {
 import {
   ErrorBanner,
   PinguLogo,
+  SectionStoryBanner,
   ToastStack,
   type ToastItem,
 } from './components/UiPrimitives.tsx';
@@ -42,18 +43,84 @@ type PageId =
   | 'logs'
   | 'settings';
 
-const PAGE_LABELS: Record<PageId, { group: string; title: string }> = {
-  dashboard: { group: 'Operations', title: 'Dashboard' },
-  notifications: { group: 'Operations', title: 'Notifications' },
-  details: { group: 'Operations', title: 'Notification Details' },
-  scheduling: { group: 'Operations', title: 'Scheduling' },
-  simulator: { group: 'Lab', title: 'Simulator' },
-  policies: { group: 'Orchestration', title: 'Fallback Policies' },
-  templates: { group: 'Orchestration', title: 'Templates' },
-  providers: { group: 'Infrastructure', title: 'Providers & Health' },
-  analytics: { group: 'Observability', title: 'Analytics' },
-  logs: { group: 'Observability', title: 'System Logs' },
-  settings: { group: 'Workspace', title: 'Settings & API Keys' },
+const PAGE_LABELS: Record<PageId, { group: string; title: string; storyTitle: string; storySub: string; variant: 'shore' | 'desk' }> = {
+  dashboard: {
+    group: 'Operations',
+    title: 'Dashboard',
+    storyTitle: 'Shoreline Overview',
+    storySub: 'Scheduled delivery health and fallback orchestration.',
+    variant: 'shore',
+  },
+  notifications: {
+    group: 'Operations',
+    title: 'Notifications',
+    storyTitle: 'Dispatch Desk',
+    storySub: 'Every message queued, tracked, and delivered with care.',
+    variant: 'desk',
+  },
+  details: {
+    group: 'Operations',
+    title: 'Notification Details',
+    storyTitle: 'Message Journey',
+    storySub: 'Follow every attempt, retry, and fallback hop from origin to delivery.',
+    variant: 'shore',
+  },
+  scheduling: {
+    group: 'Operations',
+    title: 'Scheduling',
+    storyTitle: 'Quiet Clockwork',
+    storySub: 'Time-zone aware schedules and cron routines running reliably.',
+    variant: 'desk',
+  },
+  simulator: {
+    group: 'Lab',
+    title: 'Simulator',
+    storyTitle: 'Flight Test Lab',
+    storySub: 'Test Email -> SMS -> WhatsApp failover paths safely in MOCK mode.',
+    variant: 'shore',
+  },
+  policies: {
+    group: 'Orchestration',
+    title: 'Fallback Policies',
+    storyTitle: 'Routing Playbook',
+    storySub: 'Define calm, deterministic channel chains when a primary path falters.',
+    variant: 'desk',
+  },
+  templates: {
+    group: 'Orchestration',
+    title: 'Templates',
+    storyTitle: 'Letterpress Studio',
+    storySub: 'Craft channel-tailored copy with live variable previews.',
+    variant: 'desk',
+  },
+  providers: {
+    group: 'Infrastructure',
+    title: 'Providers & Health',
+    storyTitle: 'Signal Watchtower',
+    storySub: 'Monitor Resend, Twilio, and Meta Cloud circuits in real time.',
+    variant: 'shore',
+  },
+  analytics: {
+    group: 'Observability',
+    title: 'Analytics',
+    storyTitle: 'Delivery Almanac',
+    storySub: 'Success rates, recovery trends, and latency observed from persisted logs.',
+    variant: 'shore',
+  },
+  logs: {
+    group: 'Observability',
+    title: 'System Logs',
+    storyTitle: 'Immutable Chronicle',
+    storySub: 'Every lifecycle transition and webhook receipt recorded in order.',
+    variant: 'desk',
+  },
+  settings: {
+    group: 'Workspace',
+    title: 'Settings & API Keys',
+    storyTitle: 'Workspace Vault',
+    storySub: 'Manage tenant keys, outbound webhooks, and preferences securely.',
+    variant: 'desk',
+  },
 };
 
 export default function App() {
@@ -143,14 +210,41 @@ export default function App() {
     }
   }, [selectedJob?.id]);
 
+  const refreshLive = useCallback(async () => {
+    try {
+      const [an, pr, jb, lg, sim] = await Promise.all([
+        pinguApi.getAnalytics(),
+        pinguApi.listProviders(),
+        pinguApi.listJobs(),
+        pinguApi.listLogs({ limit: 150 }),
+        pinguApi.listSimulatorRuns(),
+      ]);
+      setAnalytics(an);
+      setProviders(pr.items);
+      setJobs(jb.items);
+      setLogs(lg.items);
+      setSimulatorRuns(sim.items);
+      setErrorMsg(null);
+
+      if (selectedJob) {
+        const fresh = await pinguApi.getJob(selectedJob.id);
+        setSelectedJob(fresh);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedJob?.id]);
+
   useEffect(() => {
     void refreshAll();
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      void refreshAll();
-    }, 4000);
+      void refreshLive();
+    }, 8000);
     return () => clearInterval(timer);
-  }, [refreshAll]);
+  }, [refreshAll, refreshLive]);
 
   const openJobDetails = async (jobId: string) => {
     try {
@@ -281,6 +375,9 @@ export default function App() {
       </aside>
 
       <div className="main-area">
+        <div className="ambient-bg" aria-hidden="true">
+          <img src="/pingu-sky-bg.jpg" alt="" className="ambient-bg-img" />
+        </div>
         <header className="topbar">
           <div className="topbar-left">
             <button
@@ -326,6 +423,14 @@ export default function App() {
             <div className="card">Loading PINGU workspace...</div>
           ) : (
             <div key={page} className="page-enter">
+              {page !== 'dashboard' && (
+                <SectionStoryBanner
+                  title={meta.storyTitle}
+                  subtitle={meta.storySub}
+                  badgeText={`${analytics?.delivery_success_rate_pct ?? 100}% Delivery Rate`}
+                  variant={meta.variant}
+                />
+              )}
               {page === 'dashboard' && (
                 <DashboardOverview
                   analytics={analytics}

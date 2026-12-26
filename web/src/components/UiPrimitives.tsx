@@ -14,6 +14,45 @@ export function PinguLogo() {
   );
 }
 
+export function SectionStoryBanner({
+  title,
+  subtitle,
+  badgeText,
+  variant = 'shore',
+}: {
+  title: string;
+  subtitle: string;
+  badgeText?: string;
+  variant?: 'shore' | 'desk';
+}) {
+  return (
+    <section className="section-story-banner">
+      <img
+        src="/pingu-banner.jpg"
+        alt=""
+        aria-hidden="true"
+        className="section-story-bg"
+        style={{ objectPosition: variant === 'shore' ? 'center 62%' : 'left 45%' }}
+      />
+      <div className="section-story-content">
+        <img src="/pingu-mascot.jpg" alt="PINGU" className="section-story-avatar" />
+        <div>
+          <h3 style={{ margin: 0, fontSize: '1.06rem', fontWeight: 700 }}>{title}</h3>
+          <div className="kpi-sub" style={{ marginTop: 2 }}>
+            {subtitle}
+          </div>
+        </div>
+      </div>
+      {badgeText && (
+        <div className="section-story-meta">
+          <span className="live-dot" />
+          <span className="badge badge-blue">{badgeText}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function CircularProgressRing({
   percent,
   color = 'var(--accent)',
