@@ -61,9 +61,9 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
-      return window.localStorage.getItem('pingu_theme') === 'light' ? 'light' : 'dark';
+      return window.localStorage.getItem('pingu_theme') === 'dark' ? 'dark' : 'light';
     } catch {
-      return 'dark';
+      return 'light';
     }
   });
   const [defaultTimezone, setDefaultTimezone] = useState(() => {
@@ -173,85 +173,103 @@ export default function App() {
   return (
     <div className="layout">
       <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`}>
-        <div className="brand-row">
-          <PinguLogo />
-          <div>
-            <div className="brand-title">PINGU</div>
-            <div className="brand-sub">Never Miss a Message.</div>
+        <div>
+          <div className="brand-row">
+            <PinguLogo />
+            <div>
+              <div className="brand-title">PINGU</div>
+              <div className="brand-sub">Never Miss a Message.</div>
+            </div>
           </div>
+
+          <nav className="nav-group" aria-label="Main navigation">
+            <div className="nav-section-label">Operations</div>
+            <button
+              className={`nav-item ${page === 'dashboard' ? 'active' : ''}`}
+              onClick={() => navigate('dashboard')}
+            >
+              Dashboard
+            </button>
+            <button
+              className={`nav-item ${page === 'notifications' || page === 'details' ? 'active' : ''}`}
+              onClick={() => navigate('notifications')}
+            >
+              Notifications
+            </button>
+            <button
+              className={`nav-item ${page === 'scheduling' ? 'active' : ''}`}
+              onClick={() => navigate('scheduling')}
+            >
+              Scheduling
+            </button>
+            <button
+              className={`nav-item ${page === 'simulator' ? 'active' : ''}`}
+              onClick={() => navigate('simulator')}
+            >
+              Simulator
+            </button>
+
+            <div className="nav-section-label">Orchestration</div>
+            <button
+              className={`nav-item ${page === 'policies' ? 'active' : ''}`}
+              onClick={() => navigate('policies')}
+            >
+              Fallback Policies
+            </button>
+            <button
+              className={`nav-item ${page === 'templates' ? 'active' : ''}`}
+              onClick={() => navigate('templates')}
+            >
+              Templates
+            </button>
+
+            <div className="nav-section-label">Infrastructure</div>
+            <button
+              className={`nav-item ${page === 'providers' ? 'active' : ''}`}
+              onClick={() => navigate('providers')}
+            >
+              Providers &amp; Health
+            </button>
+
+            <div className="nav-section-label">Observability</div>
+            <button
+              className={`nav-item ${page === 'analytics' ? 'active' : ''}`}
+              onClick={() => navigate('analytics')}
+            >
+              Analytics
+            </button>
+            <button
+              className={`nav-item ${page === 'logs' ? 'active' : ''}`}
+              onClick={() => navigate('logs')}
+            >
+              System Logs
+            </button>
+
+            <div className="nav-section-label">Workspace</div>
+            <button
+              className={`nav-item ${page === 'settings' ? 'active' : ''}`}
+              onClick={() => navigate('settings')}
+            >
+              Settings &amp; API Keys
+            </button>
+          </nav>
         </div>
 
-        <nav className="nav-group" aria-label="Main navigation">
-          <div className="nav-section-label">Operations</div>
-          <button
-            className={`nav-item ${page === 'dashboard' ? 'active' : ''}`}
-            onClick={() => navigate('dashboard')}
-          >
-            Dashboard
-          </button>
-          <button
-            className={`nav-item ${page === 'notifications' || page === 'details' ? 'active' : ''}`}
-            onClick={() => navigate('notifications')}
-          >
-            Notifications
-          </button>
-          <button
-            className={`nav-item ${page === 'scheduling' ? 'active' : ''}`}
-            onClick={() => navigate('scheduling')}
-          >
-            Scheduling
-          </button>
-          <button
-            className={`nav-item ${page === 'simulator' ? 'active' : ''}`}
-            onClick={() => navigate('simulator')}
-          >
-            Simulator
-          </button>
-
-          <div className="nav-section-label">Orchestration</div>
-          <button
-            className={`nav-item ${page === 'policies' ? 'active' : ''}`}
-            onClick={() => navigate('policies')}
-          >
-            Fallback Policies
-          </button>
-          <button
-            className={`nav-item ${page === 'templates' ? 'active' : ''}`}
-            onClick={() => navigate('templates')}
-          >
-            Templates
-          </button>
-
-          <div className="nav-section-label">Infrastructure</div>
-          <button
-            className={`nav-item ${page === 'providers' ? 'active' : ''}`}
-            onClick={() => navigate('providers')}
-          >
-            Providers &amp; Health
-          </button>
-
-          <div className="nav-section-label">Observability</div>
-          <button
-            className={`nav-item ${page === 'analytics' ? 'active' : ''}`}
-            onClick={() => navigate('analytics')}
-          >
-            Analytics
-          </button>
-          <button
-            className={`nav-item ${page === 'logs' ? 'active' : ''}`}
-            onClick={() => navigate('logs')}
-          >
-            System Logs
-          </button>
-
-          <div className="nav-section-label">Workspace</div>
-          <button
-            className={`nav-item ${page === 'settings' ? 'active' : ''}`}
-            onClick={() => navigate('settings')}
-          >
-            Settings &amp; API Keys
-          </button>
-        </nav>
+        <div className="sidebar-goal">
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+            <span>Delivery Rate</span>
+            <span>{analytics?.delivery_success_rate_pct ?? 100}%</span>
+          </div>
+          <div className="goal-track">
+            <div
+              className="goal-fill"
+              style={{ width: `${Math.min(100, analytics?.delivery_success_rate_pct ?? 100)}%` }}
+            />
+          </div>
+          <div style={{ opacity: 0.82, fontSize: '0.72rem' }}>
+            {analytics?.delivered_count ?? 0} delivered · {analytics?.fallback_rescued_count ?? 0} rescued
+          </div>
+        </div>
       </aside>
 
       <div className="main-area">
@@ -273,9 +291,12 @@ export default function App() {
           </div>
 
           <div className="topbar-actions">
-            <span className="kpi-sub" style={{ display: 'none' }}>
-              {tenant?.name}
-            </span>
+            {tenant && (
+              <span className="tenant-pill">
+                <span className="tenant-avatar">{tenant.name.slice(0, 1).toUpperCase()}</span>
+                {tenant.name}
+              </span>
+            )}
             <button className="btn btn-sm btn-ghost" onClick={() => void refreshAll()}>
               Refresh
             </button>
@@ -301,10 +322,13 @@ export default function App() {
                 <DashboardOverview
                   analytics={analytics}
                   providers={providers}
+                  policies={policies}
                   jobs={jobs}
                   logs={logs}
                   onSelectJob={(id) => void openJobDetails(id)}
                   onNavigate={(p) => navigate(p)}
+                  onRefresh={refreshAll}
+                  notify={notify}
                 />
               )}
               {page === 'notifications' && (

@@ -1,26 +1,103 @@
-import type {
-  AnalyticsSummary,
-  DeliveryLog,
-  NotificationJob,
-  ProviderHealth,
+import { useState } from 'react';
+import {
+  pinguApi,
+  type AnalyticsSummary,
+  type DeliveryLog,
+  type FallbackPolicy,
+  type NotificationJob,
+  type ProviderHealth,
 } from '../api.ts';
-import { EmptyState, SimpleBarChart, StatusBadge } from '../components/UiPrimitives.tsx';
+import {
+  CircularProgressRing,
+  DonutChart,
+  EmptyState,
+  SimpleBarChart,
+  StatusBadge,
+} from '../components/UiPrimitives.tsx';
+
+function MiniMonthCalendar({ jobs }: { jobs: NotificationJob[] }) {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const today = now.getDate();
+  const firstWeekday = new Date(year, month, 1).getDay();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+  const activeDays = new Set<number>();
+  for (const j of jobs) {
+    const d = new Date(j.scheduled_at);
+    if (d.getFullYear() === year && d.getMonth() === month) {
+      activeDays.add(d.getDate());
+    }
+  }
+
+  const monthLabel = now.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+  const cells: Array<number | null> = [];
+  for (let i = 0; i < firstWeekday; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+
+  return (
+    <div>
+      <div className="section-header" style={{ marginBottom: 8 }}>
+        <span style={{ fontWeight: 600, fontSize: '0.86rem' }}>{monthLabel}</span>
+        <span className="kpi-sub">Active days</span>
+      </div>
+      <div className="mini-calendar-grid">
+        {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((wd) => (
+          <div key={wd} className="cal-head">
+            {wd}
+          </div>
+        ))}
+        {cells.map((day, idx) =>
+          day === null ? (
+            <div key={`e-${idx}`} />
+          ) : (
+            <div
+              key={day}
+              className={`cal-day ${day === today ? 'today' : ''} ${
+                activeDays.has(day) ? 'has-activity' : ''
+              }`}
+            >
+              {day}
+            </div>
+          )
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function DashboardOverview({
   analytics,
   providers,
+  policies,
   jobs,
   logs,
   onSelectJob,
   onNavigate,
+  onRefresh,
+  notify,
 }: {
   analytics: AnalyticsSummary | null;
   providers: ProviderHealth[];
+  policies: FallbackPolicy[];
   jobs: NotificationJob[];
   logs: DeliveryLog[];
   onSelectJob: (id: string) => void;
-  onNavigate: (page: 'notifications' | 'scheduling' | 'providers' | 'logs') => void;
+  onNavigate: (page: 'notifications' | 'scheduling' | 'simulator' | 'providers' | 'policies' | 'logs') => void;
+  onRefresh: () => Promise<void>;
+  notify: (type: 'success' | 'error' | 'info', msg: string) => void;
 }) {
+  const [quickRecipient, setQuickRecipient] = useState('alex@example.com');
+  const [quickPhone, setQuickPhone] = useState('+919876543210');
+  const [quickPolicyId, setQuickPolicyId] = useState(policies[0]?.id ?? 'pol_payment_alert');
+  const [quickMsg, setQuickMsg] = useState('');
+  const [sending, setSending] = useState(false);
+
+  const hour = new Date().getHours();
+  const greeting =
+    hour < 12 ? 'Good morning, operator.' : hour < 17 ? 'Good afternoon, operator.' : 'Good evening, operator.';
+
   const pendingCount =
     (analytics?.by_status['SCHEDULED'] ?? 0) +
     (analytics?.by_status['QUEUED'] ?? 0) +
@@ -28,167 +105,238 @@ export function DashboardOverview({
     (analytics?.by_status['RETRY_WAIT'] ?? 0) +
     (analytics?.by_status['AWAITING_ACK'] ?? 0);
 
-  const upcomingScheduled = jobs.filter((j) => j.status === 'SCHEDULED').slice(0, 5);
-  const recentFallbacks = logs.filter((l) => l.event_type === 'FALLBACK_TRIGGERED').slice(0, 5);
+  const healthyProviders = providers.filter((p) => p.circuit_state === 'CLOSED').length;
+  const providerHealthPct =
+    providers.length > 0 ? Math.round((healthyProviders / providers.length) * 100) : 100;
 
-  const channelChartData = [
-    {
-      label: 'WhatsApp',
-      value: analytics?.channel_stats.whatsapp.delivered ?? 0,
-      color: '#22c55e',
-    },
-    {
-      label: 'SMS',
-      value: analytics?.channel_stats.sms.delivered ?? 0,
-      color: '#3b82f6',
-    },
-    {
-      label: 'Email',
-      value: analytics?.channel_stats.email.delivered ?? 0,
-      color: '#a855f7',
-    },
+  const activePolicy = policies.find((p) => p.id === quickPolicyId) ?? policies[0];
+  const recentFallbacks = logs.filter((l) => l.event_type === 'FALLBACK_TRIGGERED').slice(0, 4);
+
+  const channelSegments = [
+    { label: 'WhatsApp', value: analytics?.channel_stats.whatsapp.delivered ?? 0, color: '#5d7f71' },
+    { label: 'SMS', value: analytics?.channel_stats.sms.delivered ?? 0, color: '#e07a5f' },
+    { label: 'Email', value: analytics?.channel_stats.email.delivered ?? 0, color: '#8da89d' },
   ];
 
   const volumeChartData = (analytics?.daily_volume ?? []).map((d) => ({
     label: d.day.slice(5),
     value: d.total,
-    color: '#3b82f6',
+    color: 'var(--accent)',
   }));
+
+  const handleQuickSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickMsg.trim()) return;
+    setSending(true);
+    try {
+      const res = await pinguApi.scheduleNotification({
+        policy_id: activePolicy?.id ?? 'pol_payment_alert',
+        recipient: {
+          email: quickRecipient.trim() || undefined,
+          phone_sms: quickPhone.trim() || undefined,
+          phone_whatsapp: quickPhone.trim() || undefined,
+        },
+        message_override: {
+          email: { subject: 'PINGU Notification', body: quickMsg.trim() },
+          sms: { body: quickMsg.trim() },
+          whatsapp: { body: quickMsg.trim() },
+        },
+      });
+      setQuickMsg('');
+      notify('success', `Dispatched ${res.notification_id}`);
+      await onRefresh();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* KPI Cards */}
-      <section className="kpi-grid" style={{ marginBottom: 0 }}>
-        <div className="card">
-          <div className="kpi-label">Total Notifications</div>
-          <div className="kpi-value">{analytics?.total_jobs ?? 0}</div>
-          <div className="kpi-sub">Total attempts: {analytics?.total_attempts ?? 0}</div>
+      {/* Clean Editorial Greeting Header (Quiet Place style) */}
+      <section className="greeting-bar">
+        <div>
+          <h2 className="greeting-title">{greeting}</h2>
+          <p className="greeting-sub">
+            {analytics?.delivered_count ?? 0} notifications delivered · {analytics?.fallback_rescued_count ?? 0} rescued via fallback · {pendingCount} pending.
+          </p>
         </div>
-        <div className="card">
-          <div className="kpi-label">Delivered</div>
-          <div className="kpi-value" style={{ color: 'var(--green)' }}>
-            {analytics?.delivered_count ?? 0}
-          </div>
-          <div className="kpi-sub">
-            Rescued by fallback: {analytics?.fallback_rescued_count ?? 0}
-          </div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Failed / Expired</div>
-          <div className="kpi-value" style={{ color: 'var(--red)' }}>
-            {analytics?.failed_count ?? 0}
-          </div>
-          <div className="kpi-sub">Retries executed: {analytics?.retry_attempts ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Pending / In-Flight</div>
-          <div className="kpi-value" style={{ color: 'var(--yellow)' }}>
-            {pendingCount}
-          </div>
-          <div className="kpi-sub">
-            Scheduled: {analytics?.by_status['SCHEDULED'] ?? 0}
-          </div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Success Rate</div>
-          <div className="kpi-value">{analytics?.delivery_success_rate_pct ?? 100}%</div>
-          <div className="kpi-sub">
-            Avg latency: {analytics?.avg_delivery_ms ?? 0} ms
-          </div>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+          <span className="badge badge-green">
+            Providers: {healthyProviders}/{providers.length} Healthy
+          </span>
+          <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('simulator')}>
+            Open Simulator
+          </button>
         </div>
       </section>
 
-      {/* Charts */}
-      <div className="grid-2">
+      {/* Compact Ring KPIs (TeamHub style) */}
+      <section className="kpi-grid" style={{ marginBottom: 0 }}>
+        <div className="card ring-kpi-card">
+          <div>
+            <div className="kpi-label">Total Notifications</div>
+            <div className="kpi-value">{analytics?.total_jobs ?? 0}</div>
+            <div className="kpi-sub">
+              Delivered: {analytics?.delivered_count ?? 0} · Failed: {analytics?.failed_count ?? 0}
+            </div>
+          </div>
+          <CircularProgressRing
+            percent={analytics?.delivery_success_rate_pct ?? 100}
+            color="var(--accent)"
+          />
+        </div>
+
+        <div className="card ring-kpi-card">
+          <div>
+            <div className="kpi-label">Fallback Recovery</div>
+            <div className="kpi-value">{analytics?.fallback_rescued_count ?? 0}</div>
+            <div className="kpi-sub">Saved via alternate channel</div>
+          </div>
+          <CircularProgressRing
+            percent={analytics?.fallback_recovery_rate_pct ?? 0}
+            color="var(--coral)"
+          />
+        </div>
+
+        <div className="card ring-kpi-card">
+          <div>
+            <div className="kpi-label">Provider Health</div>
+            <div className="kpi-value">
+              {healthyProviders}/{providers.length}
+            </div>
+            <div className="kpi-sub">Circuits CLOSED</div>
+          </div>
+          <CircularProgressRing percent={providerHealthPct} color="var(--green)" />
+        </div>
+
+        <div className="card ring-kpi-card">
+          <div>
+            <div className="kpi-label">Avg Latency</div>
+            <div className="kpi-value">{analytics?.avg_delivery_ms ?? 0} ms</div>
+            <div className="kpi-sub">Retries: {analytics?.retry_attempts ?? 0}</div>
+          </div>
+          <CircularProgressRing
+            percent={Math.min(100, (analytics?.retry_attempts ?? 0) * 10)}
+            label={`${analytics?.retry_attempts ?? 0}r`}
+            color="var(--yellow)"
+          />
+        </div>
+      </section>
+
+      {/* 4-Card Quiet Place Bento Grid */}
+      <div className="bento-grid">
+        {/* Card 1: Delivery Stats & Calendar */}
         <section className="card">
           <div className="section-header">
-            <h3>Delivery Volume by Day</h3>
-            <span className="kpi-sub">Persisted jobs</span>
+            <h3>Delivery Stats</h3>
+            <span className="kpi-sub">{analytics?.total_attempts ?? 0} attempts</span>
           </div>
-          <SimpleBarChart data={volumeChartData} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <MiniMonthCalendar jobs={jobs} />
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+              <SimpleBarChart data={volumeChartData} height={110} />
+            </div>
+          </div>
         </section>
 
+        {/* Card 2: Quick Dispatch ("Quick Input" card) */}
         <section className="card">
           <div className="section-header">
-            <h3>Channel Deliveries</h3>
-            <span className="kpi-sub">Successful deliveries per channel</span>
-          </div>
-          <SimpleBarChart data={channelChartData} />
-        </section>
-      </div>
-
-      {/* Provider Health & Recent Fallbacks */}
-      <div className="grid-2">
-        <section className="card">
-          <div className="section-header">
-            <h3>Provider Health</h3>
-            <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('providers')}>
-              Manage
+            <h3>Quick Dispatch</h3>
+            <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('notifications')}>
+              Full Composer
             </button>
           </div>
-          <div className="timeline-list">
-            {providers.map((p) => (
-              <div
-                key={p.provider_config_id}
-                className="timeline-item"
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-              >
-                <div>
-                  <strong>
-                    {p.channel.toUpperCase()} ({p.provider_name})
-                  </strong>
-                  <div className="kpi-sub">
-                    Mode: {p.provider_mode} · Error rate: {Math.round(p.recent_error_rate * 100)}%
-                  </div>
-                </div>
-                <StatusBadge status={p.circuit_state} />
+          <form onSubmit={handleQuickSend}>
+            <div className="form-group">
+              <label>Message</label>
+              <textarea
+                rows={4}
+                placeholder="Write a notification to send immediately..."
+                value={quickMsg}
+                onChange={(e) => setQuickMsg(e.target.value)}
+                required
+              />
+            </div>
+            <div className="row-2">
+              <div className="form-group">
+                <label>Email</label>
+                <input value={quickRecipient} onChange={(e) => setQuickRecipient(e.target.value)} />
               </div>
-            ))}
-          </div>
+              <div className="form-group">
+                <label>Phone (SMS / WA)</label>
+                <input value={quickPhone} onChange={(e) => setQuickPhone(e.target.value)} />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
+              <div style={{ flex: 1 }}>
+                <label>Fallback Policy</label>
+                <select value={quickPolicyId} onChange={(e) => setQuickPolicyId(e.target.value)}>
+                  {policies.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button className="btn btn-coral" type="submit" disabled={sending}>
+                {sending ? 'Sending...' : 'Send'}
+              </button>
+            </div>
+          </form>
         </section>
 
+        {/* Card 3: Active Fallback Preview & Channel Distribution */}
         <section className="card">
           <div className="section-header">
-            <h3>Recent Fallback Activations</h3>
-            <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('logs')}>
-              All Logs
+            <h3>Channel &amp; Policy Preview</h3>
+            <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('policies')}>
+              Policies
             </button>
           </div>
-          {recentFallbacks.length === 0 ? (
-            <EmptyState message="No fallback activations recorded yet." />
-          ) : (
-            <div className="timeline-list">
-              {recentFallbacks.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="timeline-item"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => onSelectJob(ev.job_id)}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <strong>
-                      {String(ev.details['from_channel'] ?? '').toUpperCase()} →{' '}
-                      {String(ev.details['to_channel'] ?? '').toUpperCase()}
-                    </strong>
-                    <span className="kpi-sub">
-                      {new Date(ev.occurred_at).toLocaleTimeString()}
-                    </span>
-                  </div>
-                  <div className="kpi-sub mono">
-                    {ev.job_id} · {String(ev.details['error_code'] ?? ev.details['reason'] ?? '')}
-                  </div>
-                </div>
+          {activePolicy && (
+            <div className="flow-strip" style={{ marginBottom: 14 }}>
+              {activePolicy.steps.map((s, idx) => (
+                <span key={s.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span className="flow-node">{s.channel.toUpperCase()}</span>
+                  {idx < activePolicy.steps.length - 1 && <span style={{ color: 'var(--muted)' }}>→</span>}
+                </span>
               ))}
             </div>
           )}
+          <DonutChart
+            segments={channelSegments}
+            centerValue={analytics?.delivered_count ?? 0}
+            centerLabel="Delivered"
+          />
+          {recentFallbacks.length > 0 && (
+            <div style={{ marginTop: 14, borderTop: '1px solid var(--border)', paddingTop: 10 }}>
+              <div className="kpi-label" style={{ marginBottom: 6 }}>
+                Recent Fallbacks
+              </div>
+              <div className="timeline-list">
+                {recentFallbacks.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="kpi-sub mono"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onSelectJob(ev.job_id)}
+                  >
+                    {ev.job_id}: {String(ev.details['from_channel'] ?? '').toUpperCase()} →{' '}
+                    {String(ev.details['to_channel'] ?? '').toUpperCase()}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
-      </div>
 
-      {/* Recent Notifications & Upcoming Scheduled */}
-      <div className="grid-2">
+        {/* Card 4: Notification Queue / Checklist ("Todo List" style) */}
         <section className="card">
           <div className="section-header">
-            <h3>Recent Notifications</h3>
+            <h3>Recent Activity Queue</h3>
             <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('notifications')}>
               View All
             </button>
@@ -196,55 +344,26 @@ export function DashboardOverview({
           {jobs.length === 0 ? (
             <EmptyState message="No notifications dispatched yet." />
           ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Status</th>
-                    <th>Channel</th>
-                    <th>Created</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {jobs.slice(0, 6).map((j) => (
-                    <tr key={j.id} className="clickable" onClick={() => onSelectJob(j.id)}>
-                      <td className="mono">{j.id}</td>
-                      <td>
-                        <StatusBadge status={j.status} />
-                      </td>
-                      <td>{j.delivered_channel ? j.delivered_channel.toUpperCase() : '—'}</td>
-                      <td>{new Date(j.created_at).toLocaleTimeString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-
-        <section className="card">
-          <div className="section-header">
-            <h3>Upcoming Scheduled Jobs</h3>
-            <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('scheduling')}>
-              Scheduler
-            </button>
-          </div>
-          {upcomingScheduled.length === 0 ? (
-            <EmptyState message="No upcoming one-time scheduled jobs." />
-          ) : (
             <div className="timeline-list">
-              {upcomingScheduled.map((j) => (
+              {jobs.slice(0, 6).map((j) => (
                 <div
                   key={j.id}
                   className="timeline-item"
-                  style={{ cursor: 'pointer', display: 'flex', justifyContent: 'space-between' }}
+                  style={{
+                    cursor: 'pointer',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                  }}
                   onClick={() => onSelectJob(j.id)}
                 >
                   <div>
-                    <div className="mono">{j.id}</div>
-                    <div className="kpi-sub">
-                      Scheduled: {new Date(j.scheduled_at).toLocaleString()}
+                    <div style={{ fontWeight: 600, fontSize: '0.84rem' }}>
+                      {j.recipient.email ?? j.recipient.phone_sms ?? j.id}
+                    </div>
+                    <div className="kpi-sub mono">
+                      {j.id} · {j.delivered_channel ? j.delivered_channel.toUpperCase() : 'pending'}
                     </div>
                   </div>
                   <StatusBadge status={j.status} />

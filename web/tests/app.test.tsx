@@ -249,10 +249,10 @@ describe('PINGU SaaS Dashboard Frontend', () => {
     render(<App />);
 
     await waitFor(() => expect(screen.getByText('Total Notifications')).toBeInTheDocument());
-    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
-
-    fireEvent.click(screen.getByText('Light Mode'));
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+    fireEvent.click(screen.getByText('Dark Mode'));
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
 
     const menuBtn = screen.getByLabelText('Toggle navigation');
     fireEvent.click(menuBtn);
