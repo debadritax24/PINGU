@@ -1,0 +1,12 @@
+node_modules
+dist
+data
+backups
+*.db
+*.db-shm
+*.db-wal
+.env
+.git
+.github
+tests
+web/tests

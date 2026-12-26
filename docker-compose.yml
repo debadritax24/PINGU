@@ -1,0 +1,28 @@
+services:
+  pingu:
+    build: .
+    container_name: pingu-engine
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      PINGU_DB_PATH: /app/data/pingu.db
+      PINGU_BACKUP_DIR: /app/backups
+    volumes:
+      - pingu_data:/app/data
+      - pingu_backups:/app/backups
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  pingu_data:
+  pingu_backups:

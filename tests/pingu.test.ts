@@ -997,4 +997,33 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
       else process.env['PINGU_EMAIL_MODE'] = prevEmailMode;
     }
   });
+
+  it('exposes /health, /ready, security headers, and creates online SQLite backups', async () => {
+    const { app } = await createTestApp();
+    const health = await app.inject({ method: 'GET', url: '/health' });
+    assert.equal(health.statusCode, 200);
+    assert.equal(health.headers['x-content-type-options'], 'nosniff');
+    assert.equal(health.headers['x-frame-options'], 'DENY');
+
+    const ready = await app.inject({ method: 'GET', url: '/ready' });
+    assert.equal(ready.statusCode, 200);
+    assert.equal(ready.json().status, 'ready');
+
+    // Verify online VACUUM INTO backup on a file-backed SQLite DB
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pingu-backup-'));
+    try {
+      const dbPath = path.join(tmpDir, 'pingu.db');
+      const backupDir = path.join(tmpDir, 'backups');
+      const ctx = await buildPinguServer({ dbPath, startScheduler: false });
+      await ctx.app.close();
+
+      // @ts-expect-error scripts/backup.mjs is an untyped ESM helper
+      const { runOnlineBackup } = await import('../scripts/backup.mjs');
+      const outPath = runOnlineBackup(dbPath, backupDir, 2) as string;
+      assert.ok(fs.existsSync(outPath));
+      assert.ok(fs.statSync(outPath).size > 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

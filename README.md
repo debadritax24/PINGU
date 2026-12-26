@@ -117,6 +117,7 @@ You can test end-to-end fallback behavior directly from the dashboard (`http://l
 | Document | Purpose | Link |
 | :--- | :--- | :--- |
 | **Project Memory** | Architectural decisions, conventions, seed IDs, and gotchas | [MEMORY.md](./MEMORY.md) |
+| **Deployment Guide** | Docker Compose, HTTPS webhooks, SQLite backups, and scaling | [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) |
 | **Provider Integrations** | Resend, Twilio, Meta WhatsApp setup, modes, and webhook verification | [docs/PROVIDER_INTEGRATIONS.md](./docs/PROVIDER_INTEGRATIONS.md) |
 | **Product Requirements (PRD)** | Personas, user stories, functional & non-functional requirements, KPIs | [docs/PRD.md](./docs/PRD.md) |
 | **System Architecture** | High-level architecture, component design, state machine, sequence flows | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) |

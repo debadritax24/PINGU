@@ -92,7 +92,22 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
       root: webDistDir,
       prefix: '/',
     });
+    app.setNotFoundHandler((request, reply) => {
+      if (request.url.startsWith('/v1/') || request.url.startsWith('/health') || request.url.startsWith('/ready')) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: 'Route not found' },
+        });
+      }
+      return reply.sendFile('index.html');
+    });
   }
+
+  // Standard HTTP security headers
+  app.addHook('onSend', async (_request, reply) => {
+    void reply.header('X-Content-Type-Options', 'nosniff');
+    void reply.header('X-Frame-Options', 'DENY');
+    void reply.header('Referrer-Policy', 'no-referrer');
+  });
 
   // Enforce Bearer API Key authentication & per-tenant rate limiting on /v1/*
   app.addHook('onRequest', requireAuth(db, rateLimiter));
@@ -113,8 +128,25 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     return {
       status: 'ok',
       service: 'pingu',
+      uptime_sec: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     };
+  });
+
+  app.get('/ready', async (_request, reply) => {
+    try {
+      db.db.prepare('SELECT 1').get();
+      return {
+        status: 'ready',
+        service: 'pingu',
+        timestamp: new Date().toISOString(),
+      };
+    } catch {
+      return reply.status(503).send({
+        status: 'unavailable',
+        service: 'pingu',
+      });
+    }
   });
 
   // 0. Auth & Tenant Management API
