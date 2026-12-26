@@ -679,3 +679,138 @@ tr.clickable:hover {
 .checkbox-row input[type='checkbox'] {
   width: auto;
 }
+
+/* Scenic Banner & Cozy Animations (Quiet Place style) */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.35);
+  }
+}
+
+@keyframes gentleFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.page-enter {
+  animation: fadeSlideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.card {
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.card:hover {
+  border-color: var(--accent);
+}
+
+.timeline-item {
+  transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.timeline-item:hover {
+  transform: translateY(-1px);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--green);
+  display: inline-block;
+  animation: pulseDot 2.2s ease-in-out infinite;
+}
+
+.scenic-banner {
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  min-height: 152px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 20px 28px;
+  background-color: var(--panel);
+}
+
+.scenic-banner-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 58%;
+  pointer-events: none;
+}
+
+[data-theme='dark'] .scenic-banner-img {
+  opacity: 0.32;
+}
+
+.scenic-banner-overlay {
+  position: relative;
+  z-index: 1;
+  background: rgba(252, 252, 249, 0.84);
+  backdrop-filter: blur(4px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 18px;
+  max-width: 520px;
+}
+
+[data-theme='dark'] .scenic-banner-overlay {
+  background: rgba(27, 35, 31, 0.88);
+}
+
+.mascot-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  animation: gentleFloat 5s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .scenic-banner {
+    justify-content: center;
+    padding: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter,
+  .live-dot,
+  .mascot-thumb {
+    animation: none;
+  }
+}

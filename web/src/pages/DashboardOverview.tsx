@@ -154,21 +154,35 @@ export function DashboardOverview({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* Clean Editorial Greeting Header (Quiet Place style) */}
-      <section className="greeting-bar">
-        <div>
-          <h2 className="greeting-title">{greeting}</h2>
-          <p className="greeting-sub">
-            {analytics?.delivered_count ?? 0} notifications delivered · {analytics?.fallback_rescued_count ?? 0} rescued via fallback · {pendingCount} pending.
+      {/* Scenic Storybook Banner Header (Quiet Place style) */}
+      <section className="scenic-banner">
+        <img
+          src="/pingu-banner.jpg"
+          alt="PINGU pine shoreline illustration"
+          className="scenic-banner-img"
+        />
+        <div className="scenic-banner-overlay">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+            <span className="live-dot" />
+            <span className="kpi-label">
+              Providers {healthyProviders}/{providers.length} Healthy
+            </span>
+          </div>
+          <h2 className="greeting-title" style={{ fontSize: '1.3rem' }}>
+            {greeting}
+          </h2>
+          <p className="greeting-sub" style={{ marginBottom: 12 }}>
+            {analytics?.delivered_count ?? 0} delivered ·{' '}
+            {analytics?.fallback_rescued_count ?? 0} rescued via fallback · {pendingCount} pending.
           </p>
-        </div>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <span className="badge badge-green">
-            Providers: {healthyProviders}/{providers.length} Healthy
-          </span>
-          <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('simulator')}>
-            Open Simulator
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button className="btn btn-sm btn-coral" onClick={() => onNavigate('notifications')}>
+              + Schedule Notification
+            </button>
+            <button className="btn btn-sm btn-ghost" onClick={() => onNavigate('simulator')}>
+              Open Simulator
+            </button>
+          </div>
         </div>
       </section>
 

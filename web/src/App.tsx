@@ -256,18 +256,26 @@ export default function App() {
         </div>
 
         <div className="sidebar-goal">
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-            <span>Delivery Rate</span>
-            <span>{analytics?.delivery_success_rate_pct ?? 100}%</span>
-          </div>
-          <div className="goal-track">
-            <div
-              className="goal-fill"
-              style={{ width: `${Math.min(100, analytics?.delivery_success_rate_pct ?? 100)}%` }}
-            />
-          </div>
-          <div style={{ opacity: 0.82, fontSize: '0.72rem' }}>
-            {analytics?.delivered_count ?? 0} delivered · {analytics?.fallback_rescued_count ?? 0} rescued
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <img src="/pingu-mascot.jpg" alt="PINGU mascot" className="mascot-thumb" />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+                <span>Delivery Rate</span>
+                <span>{analytics?.delivery_success_rate_pct ?? 100}%</span>
+              </div>
+              <div className="goal-track">
+                <div
+                  className="goal-fill"
+                  style={{
+                    width: `${Math.min(100, analytics?.delivery_success_rate_pct ?? 100)}%`,
+                    transition: 'width 0.35s ease',
+                  }}
+                />
+              </div>
+              <div style={{ opacity: 0.82, fontSize: '0.71rem' }}>
+                {analytics?.delivered_count ?? 0} delivered · {analytics?.fallback_rescued_count ?? 0} rescued
+              </div>
+            </div>
           </div>
         </div>
       </aside>
@@ -317,7 +325,7 @@ export default function App() {
           {loading && !analytics ? (
             <div className="card">Loading PINGU workspace...</div>
           ) : (
-            <>
+            <div key={page} className="page-enter">
               {page === 'dashboard' && (
                 <DashboardOverview
                   analytics={analytics}
@@ -405,7 +413,7 @@ export default function App() {
                   notify={notify}
                 />
               )}
-            </>
+            </div>
           )}
         </main>
       </div>
