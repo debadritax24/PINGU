@@ -107,6 +107,7 @@ export interface ProviderHealth {
   channel: Channel;
   provider_mode: ProviderMode;
   configured: boolean;
+  has_tenant_credentials?: boolean;
   circuit_state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
   simulation_mode: SimulationMode;
   consecutive_failures: number;
@@ -234,6 +235,22 @@ export const pinguApi = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
+  setProviderCredentials: (providerId: string, credentials: Record<string, string>) =>
+    apiFetch<{ provider_config_id: string; configured: boolean; has_tenant_credentials: boolean }>(
+      `/v1/providers/${providerId}/credentials`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ credentials }),
+      }
+    ),
+  clearProviderCredentials: (providerId: string) =>
+    apiFetch<{ provider_config_id: string; cleared: boolean; has_tenant_credentials: boolean }>(
+      `/v1/providers/${providerId}/credentials`,
+      {
+        method: 'DELETE',
+        body: '{}',
+      }
+    ),
 
   listPolicies: () => apiFetch<{ items: FallbackPolicy[] }>('/v1/policies'),
   createPolicy: (payload: unknown) =>

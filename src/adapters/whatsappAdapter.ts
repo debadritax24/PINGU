@@ -69,9 +69,16 @@ export class MetaWhatsAppAdapter implements ChannelAdapter {
   public async send(
     message: RenderedChannelMessage,
     simulationMode: SimulationMode,
-    attemptNumber: number
+    attemptNumber: number,
+    _idempotencyKey?: string,
+    credentialOverrides?: Record<string, string> | null
   ): Promise<AdapterSendOutcome> {
-    const cfg = getMetaWhatsAppConfig();
+    const envCfg = getMetaWhatsAppConfig();
+    const cfg = {
+      ...envCfg,
+      accessToken: credentialOverrides?.['access_token'] || envCfg.accessToken,
+      phoneNumberId: credentialOverrides?.['phone_number_id'] || envCfg.phoneNumberId,
+    };
 
     if (cfg.mode === 'DISABLED') {
       return {

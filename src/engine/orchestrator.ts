@@ -443,6 +443,29 @@ export class NotificationOrchestrator {
         await this.handleAckTimeout(job.id, attempt.id);
       }
     }
+
+    // 4. Auto-reconcile RECONCILIATION_REQUIRED jobs via provider status lookup (getStatus)
+    await this.reconcilePendingJobs();
+  }
+
+  public async reconcilePendingJobs(): Promise<void> {
+    if (this.stopped) return;
+    const jobs = this.db.findReconcilableJobs(10);
+    for (const job of jobs) {
+      const attempt = this.db.getLatestAwaitingAttempt(job.id);
+      if (!attempt?.provider_msg_id) continue;
+      const adapter = CHANNEL_ADAPTERS[attempt.channel];
+      if (!adapter.getStatus) continue;
+      try {
+        const credOverrides = this.db.getDecryptedProviderCredentials(job.tenant_id, attempt.channel);
+        const status = await adapter.getStatus(attempt.provider_msg_id, credOverrides);
+        if (status === 'delivered' || status === 'failed') {
+          await this.reconcileJob(job.id, status, 'auto_reconciled_via_provider_lookup');
+        }
+      } catch {
+        // Keep RECONCILIATION_REQUIRED until next tick or operator reconciliation
+      }
+    }
   }
 
   public async processJobStep(jobId: string): Promise<void> {
@@ -560,7 +583,8 @@ export class NotificationOrchestrator {
         const message = adapter.renderPayload(job.recipient, job.payload, template);
         const simMode = this.breaker.getSimulationMode(step.provider_config_id);
         const adapterMode = adapter.getMode();
-        const result = await adapter.send(message, simMode, attemptNumber, attemptId);
+        const credOverrides = this.db.getDecryptedProviderCredentials(job.tenant_id, channel);
+        const result = await adapter.send(message, simMode, attemptNumber, attemptId, credOverrides);
 
         if (result.outcome === 'DELIVERED_SYNC') {
           this.breaker.recordSuccess(step.provider_config_id);

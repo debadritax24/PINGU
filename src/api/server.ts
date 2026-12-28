@@ -699,6 +699,75 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     }
   );
 
+  // Encrypted per-tenant provider credentials (write-only; never returned in GET responses)
+  app.put(
+    '/v1/providers/:providerId/credentials',
+    { preHandler: requireRole(['ADMIN']) },
+    async (request, reply) => {
+      const { providerId } = request.params as { providerId: string };
+      const body = (request.body ?? {}) as { credentials?: Record<string, string> };
+      const providers = db.listProviders(request.auth!.tenantId);
+      const match = providers.find(
+        (p) => p.id === providerId || p.provider_name === providerId || p.channel === providerId
+      );
+      if (!match) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: `Provider "${providerId}" not found` },
+        });
+      }
+      if (!body.credentials || typeof body.credentials !== 'object') {
+        return reply.status(400).send({
+          error: { code: 'VALIDATION_ERROR', message: 'credentials object is required' },
+        });
+      }
+      const sanitized: Record<string, string> = {};
+      for (const [k, v] of Object.entries(body.credentials)) {
+        if (typeof v === 'string' && v.trim().length > 0) {
+          sanitized[k.trim()] = v.trim();
+        }
+      }
+      if (Object.keys(sanitized).length === 0) {
+        return reply.status(400).send({
+          error: { code: 'VALIDATION_ERROR', message: 'At least one non-empty credential field is required' },
+        });
+      }
+      const ok = db.setProviderCredentials(request.auth!.tenantId, match.id, sanitized);
+      if (!ok) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Provider not found' } });
+      }
+      return {
+        provider_config_id: match.id,
+        provider_name: match.provider_name,
+        channel: match.channel,
+        configured: true,
+        has_tenant_credentials: true,
+      };
+    }
+  );
+
+  app.delete(
+    '/v1/providers/:providerId/credentials',
+    { preHandler: requireRole(['ADMIN']) },
+    async (request, reply) => {
+      const { providerId } = request.params as { providerId: string };
+      const providers = db.listProviders(request.auth!.tenantId);
+      const match = providers.find(
+        (p) => p.id === providerId || p.provider_name === providerId || p.channel === providerId
+      );
+      if (!match) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: `Provider "${providerId}" not found` },
+        });
+      }
+      db.clearProviderCredentials(request.auth!.tenantId, match.id);
+      return {
+        provider_config_id: match.id,
+        cleared: true,
+        has_tenant_credentials: false,
+      };
+    }
+  );
+
   // 7. Live Fallback Simulator API (uses real NotificationOrchestrator in MOCK mode only)
   app.get('/v1/simulator/runs', async (request) => {
     return { items: db.listSimulatorRuns(request.auth!.tenantId) };

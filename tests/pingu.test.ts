@@ -1051,4 +1051,105 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('encrypts per-tenant provider credentials at rest, enforces ADMIN RBAC, and never leaks secrets', async () => {
+    const { app, db, rawInject } = await createTestApp();
+
+    // Create a DEVELOPER key to verify RBAC blocks non-ADMINs
+    const devKeyRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/keys',
+      payload: { name: 'Dev Key', role: 'DEVELOPER' },
+    });
+    assert.equal(devKeyRes.statusCode, 201);
+    const devSecret = devKeyRes.json().api_key as string;
+    const tenantId = devKeyRes.json().record.tenant_id as string;
+
+    const forbiddenRes = await rawInject({
+      method: 'PUT',
+      url: '/v1/providers/email/credentials',
+      headers: { authorization: `Bearer ${devSecret}` },
+      payload: { credentials: { api_key: 're_super_secret' } },
+    });
+    assert.equal(forbiddenRes.statusCode, 403);
+
+    // ADMIN stores encrypted credentials
+    const putRes = await app.inject({
+      method: 'PUT',
+      url: '/v1/providers/email/credentials',
+      payload: {
+        credentials: {
+          api_key: 're_super_secret',
+          from_email: 'alerts@pingu.test',
+        },
+      },
+    });
+    assert.equal(putRes.statusCode, 200);
+    assert.equal(putRes.json().has_tenant_credentials, true);
+
+    // Verify encrypted at rest and never exposed in /v1/providers/health
+    const providers = db.listProviders(tenantId);
+    const emailCfg = providers.find((p) => p.channel === 'email');
+    assert.ok(emailCfg);
+    assert.equal(emailCfg.has_tenant_credentials, true);
+    const decrypted = db.getDecryptedProviderCredentials(tenantId, 'email');
+    assert.deepEqual(decrypted, { api_key: 're_super_secret', from_email: 'alerts@pingu.test' });
+
+    const healthRes = await app.inject({ method: 'GET', url: '/v1/providers/health' });
+    assert.equal(healthRes.statusCode, 200);
+    const healthStr = JSON.stringify(healthRes.json());
+    assert.ok(!healthStr.includes('re_super_secret'));
+    const emailHealth = healthRes.json().items.find((p: { channel: string }) => p.channel === 'email');
+    assert.equal(emailHealth.has_tenant_credentials, true);
+    assert.equal(emailHealth.configured, true);
+
+    // Clear credentials
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: '/v1/providers/email/credentials',
+    });
+    assert.equal(delRes.statusCode, 200);
+    assert.equal(delRes.json().cleared, true);
+    assert.equal(db.getDecryptedProviderCredentials(tenantId, 'email'), null);
+  });
+
+  it('auto-reconciles RECONCILIATION_REQUIRED jobs via adapter.getStatus()', async () => {
+    const { app, db, orchestrator } = await createTestApp();
+    await app.inject({
+      method: 'POST',
+      url: '/v1/providers/prv_aws_ses/simulate',
+      payload: { mode: 'UNCERTAIN_TIMEOUT' },
+    });
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/v1/notifications',
+      payload: {
+        policy_id: 'pol_appointment_reminder',
+        recipient: { email: 'reconcile@example.com' },
+      },
+    });
+    const { notification_id } = createRes.json() as { notification_id: string };
+
+    await waitFor(async () => {
+      const d = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+      return d.status === 'RECONCILIATION_REQUIRED';
+    });
+
+    const attempt = db.getLatestAwaitingAttempt(notification_id);
+    assert.ok(attempt);
+    db.updateAttempt(attempt.id, { provider_msg_id: 're_lookup_123', updated_at: new Date().toISOString() });
+
+    const emailAdapter = (await import('../src/adapters/channelAdapters.ts')).CHANNEL_ADAPTERS.email;
+    const origGetStatus = emailAdapter.getStatus;
+    emailAdapter.getStatus = async () => 'delivered';
+    try {
+      await orchestrator.reconcilePendingJobs();
+      const after = (await app.inject({ method: 'GET', url: `/v1/notifications/${notification_id}` })).json();
+      assert.equal(after.status, 'DELIVERED');
+      assert.equal(after.delivered_channel, 'email');
+    } finally {
+      emailAdapter.getStatus = origGetStatus;
+    }
+  });
 });

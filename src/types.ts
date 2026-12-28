@@ -52,6 +52,7 @@ export interface ProviderConfig {
   channel: Channel;
   provider_name: string;
   is_active: boolean;
+  has_tenant_credentials?: boolean;
   created_at: string;
 }
 
@@ -217,6 +218,7 @@ export interface ProviderHealthStatus {
   channel: Channel;
   provider_mode: ProviderMode;
   configured: boolean;
+  has_tenant_credentials?: boolean;
   circuit_state: CircuitState;
   simulation_mode: SimulationMode;
   consecutive_failures: number;

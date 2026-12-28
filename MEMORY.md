@@ -75,6 +75,11 @@ This file preserves architectural decisions, conventions, engine behavior, and o
 - **Live Fallback Simulator (`/v1/simulator/*`, `web/src/pages/SimulatorPage.tsx`)**:
   - Uses the real `NotificationOrchestrator` and `pol_sim_email_sms_wa` (`Email → SMS → WhatsApp`) with `metadata.is_simulator = true`.
   - Rejects `POST /v1/simulator/run` and `POST /v1/providers/:providerId/simulate` with `409` if any targeted channel is configured in `REAL` mode.
+- **Encrypted Per-Tenant Provider Credentials & Auto-Reconciliation**:
+  - Migration v4 (`encrypted_provider_credentials`) adds `credentials_enc` and `credentials_updated_at` to `provider_configs`.
+  - `src/api/cryptoVault.ts` encrypts/decrypts JSON credential blobs using AES-256-GCM (`PINGU_ENCRYPTION_KEY`, with a local dev fallback when not in production).
+  - Admin-only `PUT /v1/providers/:providerId/credentials` and `DELETE /v1/providers/:providerId/credentials` store/clear tenant credentials; `GET /v1/providers/health` exposes only `has_tenant_credentials` and `configured`, never plaintext secrets.
+  - `ResendEmailAdapter` and `TwilioSmsAdapter` implement `getStatus()` for `RECONCILIATION_REQUIRED` jobs; `NotificationOrchestrator.reconcilePendingJobs()` runs on each `tickScheduler()` cycle to automatically resolve uncertain deliveries when `provider_msg_id` is available.
 - **JSDoc + Cron Gotcha**: Never write `*/` (such as `*/step` or `*/5`) inside `/** ... */` block comments in `.ts` files—TypeScript parses `*/` as the end of the comment block.
 - **Gitignore**: `node_modules/`, `dist/`, `data/`, `*.db*`, and `.env` are gitignored.
 
@@ -82,6 +87,4 @@ This file preserves architectural decisions, conventions, engine behavior, and o
 
 ## 5. Next Steps / Production Hardening
 
-1. Implement real transport clients (Meta WhatsApp Cloud API, Twilio SMS, AWS SES/SMTP) inside `src/adapters/` alongside the simulated adapter.
-2. Add Bearer API key validation middleware on `/v1/*` and HMAC signature verification on `/v1/webhooks/inbound/:provider`.
-3. Migrate storage and queuing from `node:sqlite` + in-memory timers to PostgreSQL + Redis/BullMQ for multi-instance horizontal scaling.
+1. Migrate storage and queuing from `node:sqlite` + in-memory timers to PostgreSQL + Redis/BullMQ for multi-instance horizontal scaling.

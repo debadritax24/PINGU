@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { decryptSecretJson, encryptSecretJson } from '../api/cryptoVault.ts';
 import type {
   ApiKeyRecord,
   ApiKeyRole,
@@ -317,6 +318,30 @@ export class PinguDatabase {
         throw err;
       }
     }
+
+    if (!applied.has(4)) {
+      const cols = new Set(
+        (
+          this.db.prepare('PRAGMA table_info(provider_configs)').all() as Array<{ name: string }>
+        ).map((c) => c.name)
+      );
+      this.db.exec('BEGIN');
+      try {
+        if (!cols.has('credentials_enc')) {
+          this.db.exec('ALTER TABLE provider_configs ADD COLUMN credentials_enc TEXT;');
+        }
+        if (!cols.has('credentials_updated_at')) {
+          this.db.exec('ALTER TABLE provider_configs ADD COLUMN credentials_updated_at TEXT;');
+        }
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(4, 'encrypted_provider_credentials', new Date().toISOString());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   private seedDefaults(): void {
@@ -527,16 +552,73 @@ export class PinguDatabase {
 
   public listProviders(tenantId: string = DEFAULT_TENANT_ID): ProviderConfig[] {
     const rows = this.db
-      .prepare('SELECT id, tenant_id, channel, provider_name, is_active, created_at FROM provider_configs WHERE tenant_id = ?')
+      .prepare(
+        'SELECT id, tenant_id, channel, provider_name, is_active, credentials_enc, created_at FROM provider_configs WHERE tenant_id = ?'
+      )
       .all(tenantId) as Array<{
       id: string;
       tenant_id: string;
       channel: Channel;
       provider_name: string;
       is_active: number;
+      credentials_enc: string | null;
       created_at: string;
     }>;
-    return rows.map((r) => ({ ...r, is_active: Boolean(r.is_active) }));
+    return rows.map((r) => ({
+      id: r.id,
+      tenant_id: r.tenant_id,
+      channel: r.channel,
+      provider_name: r.provider_name,
+      is_active: Boolean(r.is_active),
+      has_tenant_credentials: Boolean(r.credentials_enc),
+      created_at: r.created_at,
+    }));
+  }
+
+  public setProviderCredentials(
+    tenantId: string,
+    providerConfigId: string,
+    credentials: Record<string, string>
+  ): boolean {
+    const encrypted = encryptSecretJson(credentials);
+    const res = this.db
+      .prepare(
+        `UPDATE provider_configs
+         SET credentials_enc = ?, credentials_updated_at = ?
+         WHERE id = ? AND tenant_id = ?`
+      )
+      .run(encrypted, new Date().toISOString(), providerConfigId, tenantId);
+    return Number(res.changes) > 0;
+  }
+
+  public clearProviderCredentials(tenantId: string, providerConfigId: string): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE provider_configs
+         SET credentials_enc = NULL, credentials_updated_at = NULL
+         WHERE id = ? AND tenant_id = ?`
+      )
+      .run(providerConfigId, tenantId);
+    return Number(res.changes) > 0;
+  }
+
+  public getDecryptedProviderCredentials(
+    tenantId: string,
+    channel: Channel
+  ): Record<string, string> | null {
+    const row = this.db
+      .prepare(
+        `SELECT credentials_enc FROM provider_configs
+         WHERE tenant_id = ? AND channel = ? AND credentials_enc IS NOT NULL
+         LIMIT 1`
+      )
+      .get(tenantId, channel) as { credentials_enc: string } | undefined;
+    if (!row?.credentials_enc) return null;
+    try {
+      return decryptSecretJson(row.credentials_enc);
+    } catch {
+      return null;
+    }
   }
 
   public listPolicies(tenantId: string = DEFAULT_TENANT_ID): FallbackPolicy[] {
@@ -1071,6 +1153,18 @@ export class PinguDatabase {
          LIMIT ?`
       )
       .all(nowIso, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapJob(r));
+  }
+
+  public findReconcilableJobs(limit: number = 10): NotificationJob[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notification_jobs
+         WHERE status = 'RECONCILIATION_REQUIRED'
+         ORDER BY updated_at ASC
+         LIMIT ?`
+      )
+      .all(limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapJob(r));
   }
 

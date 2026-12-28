@@ -60,9 +60,17 @@ export class TwilioSmsAdapter implements ChannelAdapter {
   public async send(
     message: RenderedChannelMessage,
     simulationMode: SimulationMode,
-    attemptNumber: number
+    attemptNumber: number,
+    _idempotencyKey?: string,
+    credentialOverrides?: Record<string, string> | null
   ): Promise<AdapterSendOutcome> {
-    const cfg = getTwilioConfig();
+    const envCfg = getTwilioConfig();
+    const cfg = {
+      ...envCfg,
+      accountSid: credentialOverrides?.['account_sid'] || envCfg.accountSid,
+      authToken: credentialOverrides?.['auth_token'] || envCfg.authToken,
+      fromNumber: credentialOverrides?.['from_number'] || envCfg.fromNumber,
+    };
 
     if (cfg.mode === 'DISABLED') {
       return {
@@ -227,6 +235,35 @@ export class TwilioSmsAdapter implements ChannelAdapter {
       errorMessage: errMsg,
       latencyMs,
     };
+  }
+
+  public async getStatus(
+    providerMsgId: string,
+    credentialOverrides?: Record<string, string> | null
+  ): Promise<'delivered' | 'failed' | 'pending' | 'unknown'> {
+    const envCfg = getTwilioConfig();
+    const accountSid = credentialOverrides?.['account_sid'] || envCfg.accountSid;
+    const authToken = credentialOverrides?.['auth_token'] || envCfg.authToken;
+    if (envCfg.mode !== 'REAL' || !accountSid || !authToken || !providerMsgId) {
+      return 'unknown';
+    }
+    try {
+      const authHeader = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+      const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages/${encodeURIComponent(providerMsgId)}.json`;
+      const res = await this.fetchFn(url, {
+        method: 'GET',
+        headers: { Authorization: `Basic ${authHeader}` },
+        signal: AbortSignal.timeout(getProviderTimeoutMs()),
+      });
+      if (!res.ok) return 'unknown';
+      const data = (await res.json()) as Record<string, unknown>;
+      const status = String(data['status'] ?? '').toLowerCase();
+      if (status === 'delivered') return 'delivered';
+      if (status === 'failed' || status === 'undelivered' || status === 'canceled') return 'failed';
+      return 'pending';
+    } catch {
+      return 'unknown';
+    }
   }
 
   public parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt {

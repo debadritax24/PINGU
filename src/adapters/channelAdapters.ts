@@ -65,8 +65,13 @@ export interface ChannelAdapter {
     message: RenderedChannelMessage,
     simulationMode: SimulationMode,
     attemptNumber: number,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    credentialOverrides?: Record<string, string> | null
   ): Promise<AdapterSendOutcome>;
+  getStatus?(
+    providerMsgId: string,
+    credentialOverrides?: Record<string, string> | null
+  ): Promise<'delivered' | 'failed' | 'pending' | 'unknown'>;
   parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt;
 }
 

@@ -466,4 +466,55 @@ describe('Real Provider Adapters (Mocked HTTP)', () => {
       }
     });
   });
+
+  describe('Provider getStatus() lookup', () => {
+    it('maps Resend GET /emails/:id last_event to delivered / failed / pending', async () => {
+      process.env['PINGU_EMAIL_MODE'] = 'REAL';
+      process.env['RESEND_API_KEY'] = 're_test_123';
+      process.env['RESEND_FROM_EMAIL'] = 'noreply@pingu.test';
+
+      const deliveredAdapter = new ResendEmailAdapter(
+        CHANNEL_ADAPTERS.email,
+        mockFetch(200, { id: 're_1', last_event: 'delivered' })
+      );
+      assert.equal(await deliveredAdapter.getStatus('re_1'), 'delivered');
+
+      const bouncedAdapter = new ResendEmailAdapter(
+        CHANNEL_ADAPTERS.email,
+        mockFetch(200, { id: 're_2', last_event: 'bounced' })
+      );
+      assert.equal(await bouncedAdapter.getStatus('re_2'), 'failed');
+
+      const sentAdapter = new ResendEmailAdapter(
+        CHANNEL_ADAPTERS.email,
+        mockFetch(200, { id: 're_3', last_event: 'sent' })
+      );
+      assert.equal(await sentAdapter.getStatus('re_3'), 'pending');
+    });
+
+    it('maps Twilio GET Messages/:sid.json status to delivered / failed / pending', async () => {
+      process.env['PINGU_SMS_MODE'] = 'REAL';
+      process.env['TWILIO_ACCOUNT_SID'] = 'AC_test';
+      process.env['TWILIO_AUTH_TOKEN'] = 'tok_test';
+      process.env['TWILIO_FROM_NUMBER'] = '+15550001111';
+
+      const deliveredSms = new TwilioSmsAdapter(
+        CHANNEL_ADAPTERS.sms,
+        mockFetch(200, { sid: 'SM_1', status: 'delivered' })
+      );
+      assert.equal(await deliveredSms.getStatus('SM_1'), 'delivered');
+
+      const failedSms = new TwilioSmsAdapter(
+        CHANNEL_ADAPTERS.sms,
+        mockFetch(200, { sid: 'SM_2', status: 'undelivered' })
+      );
+      assert.equal(await failedSms.getStatus('SM_2'), 'failed');
+
+      const queuedSms = new TwilioSmsAdapter(
+        CHANNEL_ADAPTERS.sms,
+        mockFetch(200, { sid: 'SM_3', status: 'queued' })
+      );
+      assert.equal(await queuedSms.getStatus('SM_3'), 'pending');
+    });
+  });
 });

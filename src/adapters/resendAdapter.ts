@@ -50,9 +50,15 @@ export class ResendEmailAdapter implements ChannelAdapter {
     message: RenderedChannelMessage,
     simulationMode: SimulationMode,
     attemptNumber: number,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    credentialOverrides?: Record<string, string> | null
   ): Promise<AdapterSendOutcome> {
-    const cfg = getResendConfig();
+    const envCfg = getResendConfig();
+    const cfg = {
+      ...envCfg,
+      apiKey: credentialOverrides?.['api_key'] || envCfg.apiKey,
+      fromEmail: credentialOverrides?.['from_email'] || envCfg.fromEmail,
+    };
 
     if (cfg.mode === 'DISABLED') {
       return {
@@ -197,6 +203,34 @@ export class ResendEmailAdapter implements ChannelAdapter {
       errorMessage: errMsg,
       latencyMs,
     };
+  }
+
+  public async getStatus(
+    providerMsgId: string,
+    credentialOverrides?: Record<string, string> | null
+  ): Promise<'delivered' | 'failed' | 'pending' | 'unknown'> {
+    const envCfg = getResendConfig();
+    const apiKey = credentialOverrides?.['api_key'] || envCfg.apiKey;
+    if (envCfg.mode !== 'REAL' || !apiKey || !providerMsgId) {
+      return 'unknown';
+    }
+    try {
+      const res = await this.fetchFn(`https://api.resend.com/emails/${encodeURIComponent(providerMsgId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(getProviderTimeoutMs()),
+      });
+      if (!res.ok) return 'unknown';
+      const data = (await res.json()) as Record<string, unknown>;
+      const lastEvent = String(data['last_event'] ?? '').toLowerCase();
+      if (lastEvent === 'delivered') return 'delivered';
+      if (lastEvent === 'bounced' || lastEvent === 'complained' || lastEvent === 'failed') {
+        return 'failed';
+      }
+      return 'pending';
+    } catch {
+      return 'unknown';
+    }
   }
 
   public parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt {
