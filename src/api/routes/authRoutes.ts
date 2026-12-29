@@ -1,7 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import type { PinguDatabase } from '../../db/database.ts';
-import type { ApiKeyRole } from '../../types.ts';
-import { requireRole, validateOutboundWebhookUrl } from '../security.ts';
+import { validateOutboundWebhookUrl } from '../../security/ssrf.ts';
+import type { ApiKeyRole } from '../../shared/types.ts';
+import { requireRole } from '../middleware/auth.ts';
 
 export function registerAuthRoutes(app: FastifyInstance, db: PinguDatabase): void {
   app.get('/v1/auth/keys', async (request) => {

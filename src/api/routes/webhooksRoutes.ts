@@ -4,7 +4,7 @@ import {
   resolveInboundProvider,
   timingSafeEqualStrings,
   verifyInboundWebhookSignature,
-} from '../security.ts';
+} from '../../security/webhookAuth.ts';
 
 export function registerWebhookRoutes(
   app: FastifyInstance,

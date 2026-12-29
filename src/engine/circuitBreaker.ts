@@ -6,7 +6,7 @@ import type {
   ProviderHealthRecord,
   ProviderHealthStatus,
   SimulationMode,
-} from '../types.ts';
+} from '../shared/types.ts';
 
 export interface CircuitBreakerOptions {
   db?: PinguDatabase;

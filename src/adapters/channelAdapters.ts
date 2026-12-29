@@ -9,7 +9,7 @@ import type {
   ProviderMode,
   RecipientInfo,
   SimulationMode,
-} from '../types.ts';
+} from '../shared/types.ts';
 import { ResendEmailAdapter } from './resendAdapter.ts';
 import { TwilioSmsAdapter } from './twilioAdapter.ts';
 import { MetaWhatsAppAdapter } from './whatsappAdapter.ts';

@@ -3,8 +3,9 @@ import { CHANNEL_ADAPTERS } from '../../adapters/channelAdapters.ts';
 import type { PinguDatabase } from '../../db/database.ts';
 import type { ProviderCircuitBreaker } from '../../engine/circuitBreaker.ts';
 import type { NotificationOrchestrator } from '../../engine/orchestrator.ts';
-import type { Channel, RecipientInfo, SimulationMode } from '../../types.ts';
-import { requireRole, resolveInboundProvider } from '../security.ts';
+import { resolveInboundProvider } from '../../security/webhookAuth.ts';
+import type { Channel, RecipientInfo, SimulationMode } from '../../shared/types.ts';
+import { requireRole } from '../middleware/auth.ts';
 
 export function registerProviderAndSimulatorRoutes(
   app: FastifyInstance,

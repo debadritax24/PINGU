@@ -6,8 +6,8 @@ This file preserves architectural decisions, conventions, engine behavior, and o
 
 ## 1. Core Architectural Decisions
 
-- **Runtime & Language**: Node.js (`v26+`) running native TypeScript (`--experimental-strip-types`). Keep `verbatimModuleSyntax: true`, `noUncheckedIndexedAccess: true`, explicit `.ts` extensions on relative imports, and avoid TypeScript `enum` or constructor parameter properties. Domain errors live in `src/errors.ts`; shared template interpolation lives in `src/shared/template.ts`.
-- **Backend API**: Fastify v5 (`src/api/server.ts`, route modules in `src/api/routes/*`, entrypoint `src/server.ts`) with `@fastify/cors` (allowlist via `PINGU_CORS_ORIGINS`, disabled by default in production) and `@fastify/static` (serves `dist/web` when built).
+- **Runtime & Language**: Node.js (`v26+`) running native TypeScript (`--experimental-strip-types`). Keep `verbatimModuleSyntax: true`, `noUncheckedIndexedAccess: true`, explicit `.ts` extensions on relative imports, and avoid TypeScript `enum` or constructor parameter properties. Shared types, domain errors, and template helpers live in `src/shared/` (`types.ts`, `errors.ts`, `template.ts`).
+- **Backend API**: Fastify v5 (`src/api/server.ts`, auth middleware in `src/api/middleware/auth.ts`, route modules in `src/api/routes/*`, entrypoint `src/server.ts`) with `@fastify/cors` (allowlist via `PINGU_CORS_ORIGINS`, disabled by default in production) and `@fastify/static` (serves `dist/web` when built).
 - **Persistence**: Built-in `node:sqlite` (`DatabaseSync` in WAL mode with `PRAGMA busy_timeout = 5000` and foreign keys enabled) via `PinguDatabase` (`src/db/database.ts`) and schema/migrations in `src/db/schema.ts`. Using `node:sqlite` avoids native C++ `node-gyp` dependencies while preserving the relational schema documented in `docs/DATABASE_SCHEMA.md`.
   - Additive versioned migrations (`schema_migrations`) extend `notification_jobs` with `next_retry_at`, `ack_deadline_at`, `last_error`, `lease_owner`, `lease_expires_at`, `is_simulator`, and `updated_at`, add `provider_health`, `webhook_events`, and `api_keys` tables, rotate legacy demo webhook secrets, and enforce `UNIQUE(job_id, step_order, attempt_number)` on `delivery_attempts` safely without destroying existing data.
   - Default runtime DB: `data/pingu.db` (configurable via `PINGU_DB_PATH`).
@@ -25,7 +25,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - `PROVIDER_OUTAGE`: Triggered when `ProviderCircuitBreaker.isOpen()` is `true`; bypasses the channel with a `SKIPPED` (`CIRCUIT_OPEN`) attempt.
   - `UNKNOWN`: Pauses the job in `RECONCILIATION_REQUIRED` (`attempt.status = 'UNKNOWN'`) instead of risking duplicate delivery; resolvable via `POST /v1/notifications/:id/reconcile`.
 - **Persistent Circuit Breaker (`src/engine/circuitBreaker.ts`)**: Persists `CLOSED`/`OPEN`/`HALF_OPEN` state, `consecutive_failures`, `opened_at`, `outcomes`, and `simulation_mode` to `provider_health` in SQLite so state survives restarts. Defaults `failureThresholdCount = 5`, `errorRateThreshold = 0.6`, `windowSize = 10`, `cooldownMs = 30_000`. Only infrastructure failures (`TRANSIENT`, `PROVIDER_OUTAGE`, `RATE_LIMITED`) count toward tripping the breaker.
-- **Security (`src/api/security.ts`, `src/api/server.ts`)**:
+- **Security (`src/security/*`, `src/api/middleware/auth.ts`, `src/api/server.ts`)**:
   - All `/v1/*` routes (except `/v1/webhooks/inbound/:provider`) require `Authorization: Bearer <API_KEY>` (or `X-API-Key`) validated against SHA-256 `api_keys.key_hash` with `ADMIN`, `DEVELOPER`, and `VIEWER` RBAC roles and strict tenant isolation (`request.auth.tenantId`).
   - Default seeded dev key: `pingu_dev_key` (`ADMIN`, `ten_default_pingu`, rejected in `NODE_ENV=production` unless `PINGU_ALLOW_DEV_KEY=true`); frontend `web/src/api.ts` falls back to `'pingu_dev_key'` only in `DEV` mode.
   - Per-tenant sliding-window rate limiter (`TenantRateLimiter`, default `600` req/min via `PINGU_RATE_LIMIT_MAX`) and `256 KB` bounded `preParsing` / Fastify `bodyLimit`.
@@ -78,7 +78,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - Rejects `POST /v1/simulator/run` and `POST /v1/providers/:providerId/simulate` with `409` if any targeted channel is configured in `REAL` mode.
 - **Encrypted Per-Tenant Provider Credentials & Auto-Reconciliation**:
   - Migration v4 (`encrypted_provider_credentials`) adds `credentials_enc` and `credentials_updated_at` to `provider_configs`.
-  - `src/api/cryptoVault.ts` encrypts/decrypts JSON credential blobs using AES-256-GCM (`PINGU_ENCRYPTION_KEY`, with a local dev fallback when not in production).
+  - `src/security/cryptoVault.ts` encrypts/decrypts JSON credential blobs using AES-256-GCM (`PINGU_ENCRYPTION_KEY`, with a local dev fallback when not in production).
   - Admin-only `PUT /v1/providers/:providerId/credentials` and `DELETE /v1/providers/:providerId/credentials` store/clear tenant credentials; `GET /v1/providers/health` exposes only `has_tenant_credentials` and `configured`, never plaintext secrets.
   - `ResendEmailAdapter` and `TwilioSmsAdapter` implement `getStatus()` for `RECONCILIATION_REQUIRED` jobs; `NotificationOrchestrator.reconcilePendingJobs()` runs on each `tickScheduler()` cycle to automatically resolve uncertain deliveries when `provider_msg_id` is available.
 - **JSDoc + Cron Gotcha**: Never write `*/` (such as `*/step` or `*/5`) inside `/** ... */` block comments in `.ts` files—TypeScript parses `*/` as the end of the comment block.

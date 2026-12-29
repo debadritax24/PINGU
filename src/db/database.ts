@@ -2,8 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { decryptSecretJson, encryptSecretJson } from '../api/cryptoVault.ts';
-import { ConflictError, NotFoundError, ValidationError } from '../errors.ts';
+import { decryptSecretJson, encryptSecretJson } from '../security/cryptoVault.ts';
+import { ConflictError, NotFoundError, ValidationError } from '../shared/errors.ts';
 import { initializeSchema } from './schema.ts';
 import type {
   AnalyticsSummary,
@@ -25,7 +25,7 @@ import type {
   RecipientInfo,
   RecurringSchedule,
   SimulationMode,
-} from '../types.ts';
+} from '../shared/types.ts';
 
 export const DEFAULT_TENANT_ID = 'ten_default_pingu';
 

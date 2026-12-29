@@ -11,7 +11,7 @@ import type {
   ProviderMode,
   RecipientInfo,
   SimulationMode,
-} from '../types.ts';
+} from '../shared/types.ts';
 
 export type FetchLike = typeof globalThis.fetch;
 

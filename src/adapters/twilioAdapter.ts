@@ -16,7 +16,7 @@ import type {
   FailureClass,
   ProviderMode,
   SimulationMode,
-} from '../types.ts';
+} from '../shared/types.ts';
 
 const TWILIO_PERMANENT_RECIPIENT_CODES = new Set([
   21211, // Invalid 'To' Phone Number

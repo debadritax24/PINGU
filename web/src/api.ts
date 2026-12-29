@@ -23,7 +23,7 @@ import type {
   RecurringSchedule,
   SimulationMode,
   TenantInfo,
-} from '../../src/types.ts';
+} from '../../src/shared/types.ts';
 
 export type {
   AnalyticsSummary,

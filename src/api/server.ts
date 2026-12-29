@@ -11,7 +11,7 @@ import { registerAuthRoutes } from './routes/authRoutes.ts';
 import { registerNotificationRoutes } from './routes/notificationsRoutes.ts';
 import { registerProviderAndSimulatorRoutes } from './routes/providersRoutes.ts';
 import { registerWebhookRoutes } from './routes/webhooksRoutes.ts';
-import { requireAuth, TenantRateLimiter } from './security.ts';
+import { requireAuth, TenantRateLimiter } from './middleware/auth.ts';
 
 export interface BuildServerOptions {
   dbPath?: string;

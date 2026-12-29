@@ -19,7 +19,7 @@ import type {
   ProviderMode,
   RecipientInfo,
   SimulationMode,
-} from '../types.ts';
+} from '../shared/types.ts';
 
 const META_PERMANENT_RECIPIENT_CODES = new Set([
   131026, // Message undeliverable (recipient not on WhatsApp / version)

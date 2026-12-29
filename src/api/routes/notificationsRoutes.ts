@@ -10,8 +10,8 @@ import type {
   PolicyPriority,
   RecipientInfo,
   RecurringSchedule,
-} from '../../types.ts';
-import { requireRole } from '../security.ts';
+} from '../../shared/types.ts';
+import { requireRole } from '../middleware/auth.ts';
 
 function parsePositiveLimitQuery(raw: string | undefined): { valid: true; value?: number } | { valid: false } {
   if (raw === undefined || raw === '') return { valid: true, value: undefined };

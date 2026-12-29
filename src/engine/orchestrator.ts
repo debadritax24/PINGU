@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { CHANNEL_ADAPTERS, extractProviderMessageId } from '../adapters/channelAdapters.ts';
-import { resolveInboundProvider, validateOutboundWebhookUrl } from '../api/security.ts';
+import { validateOutboundWebhookUrl } from '../security/ssrf.ts';
+import { resolveInboundProvider } from '../security/webhookAuth.ts';
 import type { PinguDatabase } from '../db/database.ts';
 import { DEFAULT_TENANT_ID } from '../db/database.ts';
 import {
@@ -8,7 +9,7 @@ import {
   NoEligibleChannelError,
   NotFoundError,
   ValidationError,
-} from '../errors.ts';
+} from '../shared/errors.ts';
 import type {
   Channel,
   DeliveryAttempt,
@@ -16,7 +17,7 @@ import type {
   NotificationJob,
   NotificationPayload,
   RecipientInfo,
-} from '../types.ts';
+} from '../shared/types.ts';
 import type { ProviderCircuitBreaker } from './circuitBreaker.ts';
 import { computeNextQuietHoursEnd, computeNextRunAfter, getLocalHour } from './cron.ts';
 

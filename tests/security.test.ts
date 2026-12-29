@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { afterEach, describe, it } from 'node:test';
-import { validateOutboundWebhookUrl } from '../src/api/security.ts';
+import { validateOutboundWebhookUrl } from '../src/security/ssrf.ts';
 import { buildPinguServer, type PinguAppContext } from '../src/api/server.ts';
 
 const DEV_AUTH = { authorization: 'Bearer pingu_dev_key' };

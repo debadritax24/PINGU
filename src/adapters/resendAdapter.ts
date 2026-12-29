@@ -12,7 +12,7 @@ import type {
   RenderedChannelMessage,
 } from './channelAdapters.ts';
 import { getProviderTimeoutMs, getResendConfig } from './providerConfig.ts';
-import type { ProviderMode, SimulationMode } from '../types.ts';
+import type { ProviderMode, SimulationMode } from '../shared/types.ts';
 
 export type { FetchLike };
 

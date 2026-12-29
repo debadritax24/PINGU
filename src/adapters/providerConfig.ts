@@ -1,4 +1,4 @@
-import type { Channel, ProviderMode } from '../types.ts';
+import type { Channel, ProviderMode } from '../shared/types.ts';
 
 export interface ResendConfig {
   mode: ProviderMode;
