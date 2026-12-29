@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { interpolateTemplate } from '../shared/template.ts';
 import type {
   Channel,
   ChannelTemplateVariant,
@@ -18,6 +19,7 @@ export interface RenderedChannelMessage {
   to: string;
   subject?: string;
   body: string;
+  rawBodyTemplate?: string;
   html?: string;
   providerTemplateId?: string;
   templateParams?: string[];
@@ -45,7 +47,7 @@ export type AdapterSendOutcome =
 
 export interface NormalizedWebhookReceipt {
   providerMsgId: string;
-  status: 'delivered' | 'failed';
+  status: 'delivered' | 'failed' | 'pending';
   errorClass?: FailureClass;
   errorCode?: string;
   errorMessage?: string;
@@ -75,12 +77,6 @@ export interface ChannelAdapter {
   parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt;
 }
 
-function interpolate(text: string, variables: Record<string, string> = {}): string {
-  return text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, key: string) => {
-    return variables[key] ?? `{{${key}}}`;
-  });
-}
-
 function resolveVariant(
   channel: Channel,
   payload: NotificationPayload,
@@ -88,16 +84,24 @@ function resolveVariant(
 ): ChannelTemplateVariant {
   const override = payload.message_override?.[channel];
   const tplVariant = template?.channel_variants?.[channel];
+  const fallbackTemplateVariant =
+    template?.channel_variants?.email ??
+    template?.channel_variants?.sms ??
+    template?.channel_variants?.whatsapp;
+  const fallbackOverrideVariant =
+    payload.message_override?.sms ??
+    payload.message_override?.email ??
+    payload.message_override?.whatsapp;
+
   const fallbackBody =
     override?.body ??
     tplVariant?.body ??
-    payload.message_override?.sms?.body ??
-    payload.message_override?.email?.body ??
-    payload.message_override?.whatsapp?.body ??
+    fallbackOverrideVariant?.body ??
+    fallbackTemplateVariant?.body ??
     'Notification from PINGU';
 
   return {
-    subject: override?.subject ?? tplVariant?.subject,
+    subject: override?.subject ?? tplVariant?.subject ?? fallbackTemplateVariant?.subject,
     body: fallbackBody,
     provider_template_id: override?.provider_template_id ?? tplVariant?.provider_template_id,
   };
@@ -127,7 +131,8 @@ class BaseSimulatedAdapter implements ChannelAdapter {
       const ok = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact);
       return ok ? { valid: true } : { valid: false, reason: 'INVALID_EMAIL_FORMAT' };
     }
-    const ok = /^\+?[1-9]\d{6,14}$/.test(contact.replace(/[\s-]/g, ''));
+    const normalized = contact.replace(/[\s()-]/g, '');
+    const ok = /^\+?[1-9]\d{6,14}$/.test(normalized);
     return ok ? { valid: true } : { valid: false, reason: 'INVALID_PHONE_FORMAT' };
   }
 
@@ -142,8 +147,9 @@ class BaseSimulatedAdapter implements ChannelAdapter {
     return {
       channel: this.channel,
       to,
-      subject: variant.subject ? interpolate(variant.subject, vars) : undefined,
-      body: interpolate(variant.body, vars),
+      subject: variant.subject ? interpolateTemplate(variant.subject, vars) : undefined,
+      body: interpolateTemplate(variant.body, vars),
+      rawBodyTemplate: variant.body,
       providerTemplateId: variant.provider_template_id,
     };
   }
@@ -275,8 +281,11 @@ class BaseSimulatedAdapter implements ChannelAdapter {
       throw new Error('Webhook payload missing provider_msg_id');
     }
 
-    if (rawStatus === 'delivered' || rawStatus === 'read' || rawStatus === 'sent') {
+    if (rawStatus === 'delivered' || rawStatus === 'read') {
       return { providerMsgId, status: 'delivered' };
+    }
+    if (rawStatus === 'sent' || rawStatus === 'queued' || rawStatus === 'sending') {
+      return { providerMsgId, status: 'pending' };
     }
 
     const rawClass = String(body['error_class'] ?? 'PERMANENT_RECIPIENT').toUpperCase();

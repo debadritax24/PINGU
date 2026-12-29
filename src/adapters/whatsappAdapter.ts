@@ -1,3 +1,10 @@
+import { extractTemplatePlaceholders } from '../shared/template.ts';
+import {
+  BaseDelegatingProviderAdapter,
+  classifyTransportException,
+  parseJsonResponseBody,
+  type FetchLike,
+} from './adapterUtils.ts';
 import type {
   AdapterSendOutcome,
   ChannelAdapter,
@@ -5,7 +12,6 @@ import type {
   RenderedChannelMessage,
 } from './channelAdapters.ts';
 import { getMetaWhatsAppConfig, getProviderTimeoutMs } from './providerConfig.ts';
-import type { FetchLike } from './resendAdapter.ts';
 import type {
   FailureClass,
   NotificationPayload,
@@ -29,36 +35,31 @@ const META_TEMPLATE_ERROR_CODES = new Set([
   132012, // Template parameter format mismatch
 ]);
 
-export class MetaWhatsAppAdapter implements ChannelAdapter {
+export class MetaWhatsAppAdapter extends BaseDelegatingProviderAdapter {
   public readonly channel = 'whatsapp' as const;
-  private readonly mockAdapter: ChannelAdapter;
-  private readonly fetchFn: FetchLike;
 
   constructor(mockAdapter: ChannelAdapter, fetchFn: FetchLike = globalThis.fetch) {
-    this.mockAdapter = mockAdapter;
-    this.fetchFn = fetchFn;
+    super(mockAdapter, fetchFn);
   }
 
   public getMode(): ProviderMode {
     return getMetaWhatsAppConfig().mode;
   }
 
-  public getContact(recipient: RecipientInfo): string | undefined {
-    return this.mockAdapter.getContact(recipient);
-  }
-
-  public validateContact(contact: string): { valid: boolean; reason?: string } {
-    return this.mockAdapter.validateContact(contact);
-  }
-
-  public renderPayload(
+  public override renderPayload(
     recipient: RecipientInfo,
     payload: NotificationPayload,
     template?: NotificationTemplate
   ): RenderedChannelMessage {
-    const rendered = this.mockAdapter.renderPayload(recipient, payload, template);
+    const rendered = super.renderPayload(recipient, payload, template);
     const vars = payload.variables ?? {};
-    const templateParams = Object.values(vars).map((v) => String(v));
+    const placeholders = rendered.rawBodyTemplate
+      ? extractTemplatePlaceholders(rendered.rawBodyTemplate)
+      : [];
+    const templateParams =
+      placeholders.length > 0
+        ? placeholders.map((key) => vars[key] ?? '')
+        : Object.values(vars).map((v) => String(v));
     return {
       ...rendered,
       templateParams: templateParams.length > 0 ? templateParams : undefined,
@@ -147,13 +148,7 @@ export class MetaWhatsAppAdapter implements ChannelAdapter {
       });
 
       const latencyMs = Date.now() - start;
-      const bodyText = await res.text();
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
-      } catch {
-        parsed = { message: bodyText };
-      }
+      const parsed = await parseJsonResponseBody(res);
 
       const messages = parsed['messages'];
       if (res.ok && Array.isArray(messages) && messages[0] && typeof messages[0] === 'object') {
@@ -169,27 +164,7 @@ export class MetaWhatsAppAdapter implements ChannelAdapter {
 
       return this.classifyHttpError(res.status, parsed, latencyMs);
     } catch (err) {
-      const latencyMs = Date.now() - start;
-      const name = err instanceof Error ? err.name : '';
-      const msg = err instanceof Error ? err.message : String(err);
-
-      if (name === 'TimeoutError' || name === 'AbortError' || msg.toLowerCase().includes('timeout')) {
-        return {
-          outcome: 'ERROR',
-          errorClass: 'UNKNOWN',
-          errorCode: 'META_WA_TIMEOUT_UNCERTAIN',
-          errorMessage: `Meta WhatsApp request timed out; delivery outcome uncertain: ${msg}`,
-          latencyMs,
-        };
-      }
-
-      return {
-        outcome: 'ERROR',
-        errorClass: 'TRANSIENT',
-        errorCode: 'META_WA_NETWORK_ERROR',
-        errorMessage: `Meta WhatsApp network error: ${msg}`,
-        latencyMs,
-      };
+      return classifyTransportException(err, 'Meta WhatsApp', 'META_WA', Date.now() - start);
     }
   }
 
@@ -280,6 +255,9 @@ export class MetaWhatsAppAdapter implements ChannelAdapter {
             }
             if (statusStr === 'delivered' || statusStr === 'read') {
               return { providerMsgId: msgId, status: 'delivered' };
+            }
+            if (statusStr === 'sent') {
+              return { providerMsgId: msgId, status: 'pending' };
             }
             if (statusStr === 'failed') {
               const errs = st['errors'];

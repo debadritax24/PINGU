@@ -419,18 +419,21 @@ describe('Real Provider Adapters (Mocked HTTP)', () => {
       const jobId = createRes.json().notification_id as string;
 
       // Wait for delivery via WhatsApp
+      let deliveredDetail: { delivered_channel: string; attempts: Array<{ channel: string }> } | null = null;
       for (let i = 0; i < 60; i++) {
         const d = (await ctx.app.inject({ method: 'GET', url: `/v1/notifications/${jobId}`, headers: auth })).json();
         if (d.status === 'DELIVERED') {
-          assert.equal(d.delivered_channel, 'whatsapp');
-          assert.equal(d.attempts.length, 3);
-          assert.equal(d.attempts[0].channel, 'email');
-          assert.equal(d.attempts[1].channel, 'sms');
-          assert.equal(d.attempts[2].channel, 'whatsapp');
+          deliveredDetail = d;
           break;
         }
         await new Promise((r) => setTimeout(r, 25));
       }
+      assert.ok(deliveredDetail, 'Timed out waiting for WhatsApp fallback delivery');
+      assert.equal(deliveredDetail.delivered_channel, 'whatsapp');
+      assert.equal(deliveredDetail.attempts.length, 3);
+      assert.equal(deliveredDetail.attempts[0]?.channel, 'email');
+      assert.equal(deliveredDetail.attempts[1]?.channel, 'sms');
+      assert.equal(deliveredDetail.attempts[2]?.channel, 'whatsapp');
 
       // Test DISABLED provider mode fails cleanly when all providers are disabled
       process.env['PINGU_EMAIL_MODE'] = 'DISABLED';
@@ -455,15 +458,18 @@ describe('Real Provider Adapters (Mocked HTTP)', () => {
       });
       const disabledId = disabledRes.json().notification_id as string;
 
+      let failedDetail: { failure_reason: string; attempts: Array<{ error_code: string }> } | null = null;
       for (let i = 0; i < 60; i++) {
         const d = (await ctx.app.inject({ method: 'GET', url: `/v1/notifications/${disabledId}`, headers: auth })).json();
         if (d.status === 'FAILED') {
-          assert.equal(d.failure_reason, 'ALL_CHANNELS_EXHAUSTED');
-          assert.ok(d.attempts.every((a: { error_code: string }) => a.error_code === 'PROVIDER_DISABLED'));
+          failedDetail = d;
           break;
         }
         await new Promise((r) => setTimeout(r, 25));
       }
+      assert.ok(failedDetail, 'Timed out waiting for FAILED status in DISABLED mode');
+      assert.equal(failedDetail.failure_reason, 'ALL_CHANNELS_EXHAUSTED');
+      assert.ok(failedDetail.attempts.every((a) => a.error_code === 'PROVIDER_DISABLED'));
     });
   });
 

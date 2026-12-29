@@ -1,4 +1,6 @@
-FROM node:24-slim AS builder
+# Pin to an immutable digest (e.g. node:24-bookworm-slim@sha256:...) in production pipelines
+ARG NODE_BASE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_BASE_IMAGE} AS builder
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -9,7 +11,7 @@ COPY src ./src
 COPY web ./web
 RUN npm run build
 
-FROM node:24-slim AS runner
+FROM ${NODE_BASE_IMAGE} AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
@@ -28,6 +30,6 @@ USER node
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:3000/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:3000/ready',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "src/server.ts"]

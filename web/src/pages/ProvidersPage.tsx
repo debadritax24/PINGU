@@ -167,8 +167,11 @@ export function ProvidersPage({
                 </div>
 
                 <div className="form-group" style={{ marginTop: 12 }}>
-                  <label>Fault-Injection Simulation Mode (MOCK testing)</label>
+                  <label htmlFor={`prov-sim-${p.provider_config_id}`}>
+                    Fault-Injection Simulation Mode (MOCK testing)
+                  </label>
                   <select
+                    id={`prov-sim-${p.provider_config_id}`}
                     value={p.simulation_mode}
                     onChange={(e) =>
                       void handleSimChange(p.provider_config_id, e.target.value as SimulationMode)
@@ -222,8 +225,11 @@ export function ProvidersPage({
                     </div>
                     {fields.map((f) => (
                       <div key={f.key} className="form-group" style={{ marginBottom: 0 }}>
-                        <label>{f.label}</label>
+                        <label htmlFor={`prov-cred-${p.provider_config_id}-${f.key}`}>
+                          {f.label}
+                        </label>
                         <input
+                          id={`prov-cred-${p.provider_config_id}-${f.key}`}
                           type={f.secret ? 'password' : 'text'}
                           placeholder={f.placeholder}
                           value={formValues[f.key] ?? ''}

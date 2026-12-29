@@ -138,8 +138,9 @@ export function PoliciesPage({
 
         <form onSubmit={handleSave}>
           <div className="form-group">
-            <label>Policy Name</label>
+            <label htmlFor="pol-name">Policy Name</label>
             <input
+              id="pol-name"
               placeholder="e.g. Appointment Reminder Escalation"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -149,8 +150,9 @@ export function PoliciesPage({
 
           <div className="row-2">
             <div className="form-group">
-              <label>Priority</label>
+              <label htmlFor="pol-priority">Priority</label>
               <select
+                id="pol-priority"
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as PolicyPriority)}
               >
@@ -163,16 +165,18 @@ export function PoliciesPage({
             <div className="form-group">
               <label>Options</label>
               <div className="checkbox-row" style={{ paddingTop: 6 }}>
-                <label>
+                <label htmlFor="pol-timeout-fail">
                   <input
+                    id="pol-timeout-fail"
                     type="checkbox"
                     checked={treatUnackedAsFail}
                     onChange={(e) => setTreatUnackedAsFail(e.target.checked)}
                   />
                   Timeout = Fail
                 </label>
-                <label>
+                <label htmlFor="pol-quiet-hours">
                   <input
+                    id="pol-quiet-hours"
                     type="checkbox"
                     checked={respectQuietHours}
                     onChange={(e) => setRespectQuietHours(e.target.checked)}
@@ -202,8 +206,9 @@ export function PoliciesPage({
 
               <div className="row-2">
                 <div className="form-group">
-                  <label>Channel</label>
+                  <label htmlFor={`pol-step-ch-${idx}`}>Channel</label>
                   <select
+                    id={`pol-step-ch-${idx}`}
                     value={step.channel}
                     onChange={(e) => updateStep(idx, { channel: e.target.value as Channel })}
                   >
@@ -213,8 +218,9 @@ export function PoliciesPage({
                   </select>
                 </div>
                 <div className="form-group">
-                  <label>Max Retries</label>
+                  <label htmlFor={`pol-step-ret-${idx}`}>Max Retries</label>
                   <input
+                    id={`pol-step-ret-${idx}`}
                     type="number"
                     min={0}
                     max={10}
@@ -226,8 +232,9 @@ export function PoliciesPage({
 
               <div className="row-2">
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label>Base Delay (sec)</label>
+                  <label htmlFor={`pol-step-delay-${idx}`}>Base Delay (sec)</label>
                   <input
+                    id={`pol-step-delay-${idx}`}
                     type="number"
                     min={1}
                     value={step.base_delay_sec}
@@ -235,8 +242,9 @@ export function PoliciesPage({
                   />
                 </div>
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label>ACK Timeout (sec)</label>
+                  <label htmlFor={`pol-step-ack-${idx}`}>ACK Timeout (sec)</label>
                   <input
+                    id={`pol-step-ack-${idx}`}
                     type="number"
                     min={5}
                     value={step.ack_timeout_sec}

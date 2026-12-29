@@ -237,6 +237,7 @@ function makeMockApi() {
 describe('PINGU SaaS Dashboard Frontend', () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.location.hash = '';
   });
 
   afterEach(() => {
@@ -333,5 +334,96 @@ describe('PINGU SaaS Dashboard Frontend', () => {
     );
     render(<App />);
     await waitFor(() => expect(screen.getByText('API unreachable')).toBeInTheDocument());
+  });
+
+  it('stops Simulator polling on RECONCILIATION_REQUIRED and resets Templates form cleanly', async () => {
+    let jobFetchCount = 0;
+    const baseFetch = makeMockApi();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/v1/simulator/run' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              notification_id: 'ntf_sim_f',
+              scenario_id: 'F_UNKNOWN_OUTCOME',
+              policy_id: 'pol_1',
+              recovery_job_id: null,
+              simulated: true,
+            }),
+            { status: 202, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url === '/v1/notifications/ntf_sim_f') {
+          jobFetchCount += 1;
+          return new Response(
+            JSON.stringify({
+              id: 'ntf_sim_f',
+              policy_id: 'pol_1',
+              template_id: null,
+              recurring_schedule_id: null,
+              recipient: { email: 'uncertain@sim.pingu' },
+              payload: { variables: {} },
+              metadata: { is_simulator: true, scenario_id: 'F_UNKNOWN_OUTCOME' },
+              status: 'RECONCILIATION_REQUIRED',
+              current_step_index: 0,
+              current_retry: 0,
+              delivered_channel: null,
+              failure_reason: null,
+              last_error: 'GATEWAY_TIMEOUT_UNCERTAIN',
+              scheduled_at: '2026-12-26T10:00:00.000Z',
+              next_retry_at: null,
+              ack_deadline_at: null,
+              expires_at: null,
+              completed_at: null,
+              created_at: '2026-12-26T10:00:00.000Z',
+              attempts: [],
+              timeline: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url === '/v1/templates' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'tpl_1',
+                  tenant_id: 'ten_default_pingu',
+                  slug: 'custom_slug',
+                  name: 'Existing Template',
+                  channel_variants: { email: { subject: 'Old Subj', body: 'Old Body' } },
+                  created_at: '2026-12-26T00:00:00.000Z',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('Total Notifications')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Simulator' }));
+    await waitFor(() => expect(screen.getByText('Execute Scenario')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Execute Scenario' }));
+
+    await waitFor(() => expect(screen.getByText('Reconcile: Delivered')).toBeInTheDocument());
+    const countRightAfter = jobFetchCount;
+    await new Promise((r) => setTimeout(r, 800));
+    expect(jobFetchCount).toBe(countRightAfter);
+
+    // Templates resetForm clears loaded fields
+    fireEvent.click(screen.getByRole('button', { name: 'Templates' }));
+    await waitFor(() => expect(screen.getByText('Existing Template')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect((screen.getByLabelText('Email Subject') as HTMLInputElement).value).toBe('Old Subj');
+    fireEvent.click(screen.getByRole('button', { name: 'New Template' }));
+    expect((screen.getByLabelText('Email Subject') as HTMLInputElement).value).not.toBe('Old Subj');
   });
 });

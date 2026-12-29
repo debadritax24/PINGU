@@ -6,9 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -21,14 +29,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Syntax Check Backup Script
+        run: node --check scripts/backup.mjs
+
       - name: Backend Type-Check
         run: npm run typecheck
 
       - name: Frontend Type-Check
         run: npx tsc -p web/tsconfig.json --noEmit
 
-      - name: Production Build
-        run: npm run build
+      - name: Frontend Production Bundle
+        run: npx vite build --config web/vite.config.ts
 
       - name: Backend & E2E Tests
         run: npm test

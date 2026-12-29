@@ -112,7 +112,7 @@ Returns current status, delivered channel, and full attempt/fallback history.
 
 ### 1.4 Query Delivery Logs
 - **Endpoint:** `GET /v1/logs`
-- **Query Params:** `status`, `channel`, `policy_id`, `recipient_email`, `from`, `to`, `limit`, `cursor`
+- **Query Params:** `event_type`, `channel`, `job_id`, `limit` (positive integer, max 300)
 
 ---
 
@@ -161,7 +161,8 @@ Returns current status, delivered channel, and full attempt/fallback history.
 ```
 
 - **List Policies:** `GET /v1/policies`
-- **Update Policy:** `PUT /v1/policies/{policy_id}`
+- **Update Policy:** `PATCH /v1/policies/{policy_id}`
+- **Delete Policy:** `DELETE /v1/policies/{policy_id}`
 
 ---
 
@@ -184,8 +185,9 @@ Returns current status, delivered channel, and full attempt/fallback history.
 
 ## 4. Provider Health & Analytics API
 
+- **Provider Configs:** `GET /v1/providers`, `POST /v1/providers` (ADMIN)
 - **Provider Circuit Status:** `GET /v1/providers/health` — returns `CLOSED`, `OPEN`, or `HALF_OPEN` state plus recent failure rates per provider.
-- **Delivery Metrics:** `GET /v1/analytics/summary?from=...&to=...` — returns delivery success rate, fallback recovery rate, average time-to-deliver, and breakdown by channel.
+- **Delivery Metrics:** `GET /v1/analytics/summary` — returns delivery success rate, fallback recovery rate, average time-to-deliver, recent 14-day daily volume, and breakdown by channel.
 
 ---
 

@@ -1,179 +1,71 @@
-export type Channel = 'whatsapp' | 'sms' | 'email';
-export type ProviderMode = 'MOCK' | 'REAL' | 'DISABLED';
-export type ApiKeyRole = 'ADMIN' | 'DEVELOPER' | 'VIEWER';
-export type PolicyPriority = 'CRITICAL' | 'HIGH' | 'NORMAL' | 'LOW';
-export type SimulationMode =
-  | 'NORMAL'
-  | 'TRANSIENT_ERROR'
-  | 'PROVIDER_OUTAGE'
-  | 'PERMANENT_ERROR'
-  | 'ASYNC_TIMEOUT'
-  | 'UNCERTAIN_TIMEOUT';
+import type {
+  AnalyticsSummary,
+  ApiKeyRecord,
+  ApiKeyRole,
+  AttemptStatus,
+  Channel,
+  ChannelTemplateVariant,
+  CircuitState,
+  DeliveryAttempt,
+  DeliveryLog,
+  FailureClass,
+  FallbackPolicy,
+  FallbackPolicyStep,
+  JobStatus,
+  NotificationJob as BaseNotificationJob,
+  NotificationPayload,
+  NotificationTemplate,
+  PolicyPriority,
+  ProviderConfig,
+  ProviderHealthStatus,
+  ProviderMode,
+  RecipientInfo,
+  RecurringSchedule,
+  SimulationMode,
+  TenantInfo,
+} from '../../src/types.ts';
 
-export interface FallbackPolicyStep {
-  id: string;
-  step_order: number;
-  channel: Channel;
-  provider_config_id: string;
-  provider_name: string;
-  max_retries: number;
-  base_delay_sec: number;
-  max_backoff_sec: number;
-  ack_timeout_sec: number;
-}
+export type {
+  AnalyticsSummary,
+  ApiKeyRecord,
+  ApiKeyRole,
+  AttemptStatus,
+  Channel,
+  ChannelTemplateVariant,
+  CircuitState,
+  DeliveryAttempt,
+  DeliveryLog,
+  FailureClass,
+  FallbackPolicy,
+  FallbackPolicyStep,
+  JobStatus,
+  NotificationPayload,
+  NotificationTemplate,
+  PolicyPriority,
+  ProviderConfig,
+  ProviderHealthStatus,
+  ProviderMode,
+  RecipientInfo,
+  RecurringSchedule,
+  SimulationMode,
+  TenantInfo,
+};
 
-export interface FallbackPolicy {
-  id: string;
-  name: string;
-  priority: PolicyPriority;
-  treat_unacked_as_failure: boolean;
-  respect_quiet_hours: boolean;
-  created_at: string;
-  steps: FallbackPolicyStep[];
-}
+export type ProviderHealth = ProviderHealthStatus;
 
-export interface NotificationTemplate {
-  id: string;
-  slug: string;
-  name: string;
-  channel_variants: Partial<
-    Record<Channel, { subject?: string; body: string; provider_template_id?: string }>
-  >;
-  created_at: string;
-}
-
-export interface DeliveryAttempt {
-  id: string;
-  step_order: number;
-  attempt_number: number;
-  channel: Channel;
-  provider_name: string | null;
-  provider_msg_id: string | null;
-  status: string;
-  error_class: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  latency_ms: number | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface DeliveryLog {
-  id: number;
-  job_id: string;
-  attempt_id: string | null;
-  event_type: string;
-  channel: Channel | null;
-  details: Record<string, unknown>;
-  occurred_at: string;
-}
-
-export interface NotificationJob {
-  id: string;
-  policy_id: string;
-  template_id: string | null;
-  recurring_schedule_id: string | null;
-  recipient: {
-    email?: string;
-    phone_sms?: string;
-    phone_whatsapp?: string;
-    timezone?: string;
-    opt_outs?: Channel[];
-  };
-  payload: {
-    variables?: Record<string, string>;
-    message_override?: Partial<Record<Channel, { subject?: string; body: string }>>;
-  };
-  metadata: Record<string, unknown>;
-  status: string;
-  current_step_index: number;
-  current_retry: number;
-  delivered_channel: Channel | null;
-  failure_reason: string | null;
-  last_error: string | null;
-  scheduled_at: string;
-  next_retry_at: string | null;
-  ack_deadline_at: string | null;
-  expires_at: string | null;
-  completed_at: string | null;
-  created_at: string;
+export interface NotificationJob extends BaseNotificationJob {
   attempts?: DeliveryAttempt[];
   timeline?: DeliveryLog[];
 }
 
-export interface ProviderHealth {
-  provider_config_id: string;
-  provider_name: string;
-  channel: Channel;
-  provider_mode: ProviderMode;
-  configured: boolean;
-  has_tenant_credentials?: boolean;
-  circuit_state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
-  simulation_mode: SimulationMode;
-  consecutive_failures: number;
-  recent_error_rate: number;
-  recent_sample_count: number;
-  opened_until: string | null;
-  last_success_at: string | null;
-  last_error_at: string | null;
-}
-
-export interface RecurringSchedule {
-  id: string;
-  name: string;
-  cron_expression: string;
-  timezone: string;
-  policy_id: string;
-  template_id: string | null;
-  recipient: NotificationJob['recipient'];
-  next_run_at: string;
-  status: 'ACTIVE' | 'PAUSED' | 'COMPLETED';
-  created_at: string;
-}
-
-export interface AnalyticsSummary {
-  total_jobs: number;
-  by_status: Record<string, number>;
-  delivered_count: number;
-  failed_count: number;
-  fallback_rescued_count: number;
-  delivery_success_rate_pct: number;
-  fallback_recovery_rate_pct: number;
-  avg_delivery_ms: number;
-  total_attempts: number;
-  retry_attempts: number;
-  delivered_by_channel: Record<Channel, number>;
-  channel_stats: Record<Channel, { total: number; delivered: number; failed: number }>;
-  failure_reasons: Array<{ reason: string; count: number }>;
-  daily_volume: Array<{ day: string; total: number; delivered: number; failed: number }>;
-}
-
-export interface ApiKeyRecord {
-  id: string;
-  tenant_id: string;
-  name: string;
-  key_prefix: string;
-  role: ApiKeyRole;
-  is_active: boolean;
-  last_used_at: string | null;
-  expires_at: string | null;
-  created_at: string;
-  revoked_at: string | null;
-}
-
-export interface TenantInfo {
-  id: string;
-  name: string;
-  webhook_url: string | null;
-  created_at: string;
-}
-
 export function getApiKey(): string {
   try {
-    return window.localStorage.getItem('pingu_api_key') || 'pingu_dev_key';
+    const stored = window.localStorage.getItem('pingu_api_key')?.trim();
+    if (stored) return stored;
   } catch {
-    return 'pingu_dev_key';
+    // ignore storage errors
   }
+  return import.meta.env?.DEV ? 'pingu_dev_key' : '';
 }
 
 export function setApiKey(key: string): void {
@@ -189,13 +81,17 @@ export function setApiKey(key: string): void {
 }
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getApiKey();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
   const res = await fetch(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${getApiKey()}`,
-      ...(init?.headers ?? {}),
-    },
     ...init,
+    headers,
   });
   const data = await res.json();
   if (!res.ok) {
@@ -284,7 +180,7 @@ export const pinguApi = {
       method: 'DELETE',
     }),
 
-  listJobs: (limit: number = 150) =>
+  listJobs: (limit: number = 200) =>
     apiFetch<{ items: NotificationJob[] }>(`/v1/notifications?limit=${limit}`),
   getJob: (id: string) => apiFetch<NotificationJob>(`/v1/notifications/${id}`),
   scheduleNotification: (payload: unknown) =>
@@ -334,9 +230,9 @@ export const pinguApi = {
       error_message?: string;
     }
   ) =>
-    apiFetch(`/v1/webhooks/inbound/${provider}`, {
+    apiFetch('/v1/simulator/webhook', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ provider, ...payload }),
     }),
 
   listSimulatorRuns: () => apiFetch<{ items: NotificationJob[] }>('/v1/simulator/runs'),
@@ -346,13 +242,16 @@ export const pinguApi = {
     recipient?: NotificationJob['recipient'];
     custom_message?: string;
   }) =>
-    apiFetch<{ notification_id: string; scenario_id: string; policy_id: string; simulated: boolean }>(
-      '/v1/simulator/run',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    apiFetch<{
+      notification_id: string;
+      scenario_id: string;
+      policy_id: string;
+      recovery_job_id?: string | null;
+      simulated: boolean;
+    }>('/v1/simulator/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   resetSimulator: () =>
     apiFetch<{ reset: boolean }>('/v1/simulator/reset', { method: 'POST', body: '{}' }),
 };

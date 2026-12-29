@@ -60,7 +60,10 @@ export function NotificationsPage({
     return jobs.filter((j) => {
       if (statusFilter && j.status !== statusFilter) return false;
       if (channelFilter && j.delivered_channel !== channelFilter) return false;
-      if (dateFilter && !j.created_at.startsWith(dateFilter)) return false;
+      if (dateFilter) {
+        const localDay = new Date(j.created_at).toLocaleDateString('en-CA');
+        if (localDay !== dateFilter) return false;
+      }
       if (q) {
         const hay = `${j.id} ${j.recipient.email ?? ''} ${j.recipient.phone_sms ?? ''} ${j.recipient.phone_whatsapp ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -84,17 +87,28 @@ export function NotificationsPage({
     setSubmitting(true);
     try {
       const scheduledAt = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
-      const messageOverride = customBody.trim()
+      const trimmedSubject = customSubject.trim();
+      const trimmedBody = customBody.trim();
+      const selectedTplEmailBody = selectedTemplate?.channel_variants.email?.body ?? '';
+
+      const messageOverride = trimmedBody
         ? {
-            email: { subject: customSubject || 'PINGU Notification', body: customBody },
-            sms: { body: customBody },
-            whatsapp: { body: customBody },
+            email: { subject: trimmedSubject || 'PINGU Notification', body: trimmedBody },
+            sms: { body: trimmedBody },
+            whatsapp: { body: trimmedBody },
           }
-        : undefined;
+        : trimmedSubject
+          ? {
+              email: {
+                subject: trimmedSubject,
+                body: selectedTplEmailBody || trimmedSubject,
+              },
+            }
+          : undefined;
 
       const res = await pinguApi.scheduleNotification({
         policy_id: policyId || policies[0]?.id,
-        template_id: customBody.trim() ? null : templateId || null,
+        template_id: trimmedBody ? null : templateId || null,
         scheduled_at: scheduledAt,
         recipient: {
           email: email.trim() || undefined,
@@ -104,15 +118,10 @@ export function NotificationsPage({
           opt_outs: optOuts,
         },
         variables: {
-          customer_name: varName,
-          amount: varAmount,
-          reference: varRef,
-          due_date: '2026-12-30',
-          event_name: 'Scheduled Appointment',
-          date_time: 'Tomorrow 10:00 AM',
-          location: 'Main Office',
-          headline: 'System Alert',
-          details: customBody || 'Please check your account.',
+          ...(varName.trim() ? { customer_name: varName.trim() } : {}),
+          ...(varAmount.trim() ? { amount: varAmount.trim() } : {}),
+          ...(varRef.trim() ? { reference: varRef.trim() } : {}),
+          ...(trimmedBody ? { details: trimmedBody } : {}),
         },
         message_override: messageOverride,
       });
@@ -151,8 +160,8 @@ export function NotificationsPage({
             <div className="grid-2">
               <div>
                 <div className="form-group">
-                  <label>Fallback Policy</label>
-                  <select value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
+                  <label htmlFor="notif-policy">Fallback Policy</label>
+                  <select id="notif-policy" value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
                     {policies.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name} ({p.steps.map((s) => s.channel).join(' → ')})
@@ -162,8 +171,8 @@ export function NotificationsPage({
                 </div>
 
                 <div className="form-group">
-                  <label>Template (or leave blank to use custom message)</label>
-                  <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+                  <label htmlFor="notif-template">Template (or leave blank to use custom message)</label>
+                  <select id="notif-template" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
                     <option value="">Custom Message</option>
                     {templates.map((t) => (
                       <option key={t.id} value={t.id}>
@@ -175,23 +184,23 @@ export function NotificationsPage({
 
                 <div className="row-2">
                   <div className="form-group">
-                    <label>Email</label>
-                    <input value={email} onChange={(e) => setEmail(e.target.value)} />
+                    <label htmlFor="notif-email">Email</label>
+                    <input id="notif-email" value={email} onChange={(e) => setEmail(e.target.value)} />
                   </div>
                   <div className="form-group">
-                    <label>SMS Phone</label>
-                    <input value={phoneSms} onChange={(e) => setPhoneSms(e.target.value)} />
+                    <label htmlFor="notif-sms">SMS Phone</label>
+                    <input id="notif-sms" value={phoneSms} onChange={(e) => setPhoneSms(e.target.value)} />
                   </div>
                 </div>
 
                 <div className="row-2">
                   <div className="form-group">
-                    <label>WhatsApp Phone</label>
-                    <input value={phoneWa} onChange={(e) => setPhoneWa(e.target.value)} />
+                    <label htmlFor="notif-wa">WhatsApp Phone</label>
+                    <input id="notif-wa" value={phoneWa} onChange={(e) => setPhoneWa(e.target.value)} />
                   </div>
                   <div className="form-group">
-                    <label>Recipient Timezone</label>
-                    <input value={timezone} onChange={(e) => setTimezone(e.target.value)} />
+                    <label htmlFor="notif-tz">Recipient Timezone</label>
+                    <input id="notif-tz" value={timezone} onChange={(e) => setTimezone(e.target.value)} />
                   </div>
                 </div>
 
@@ -199,8 +208,9 @@ export function NotificationsPage({
                   <label>Channel Opt-Outs</label>
                   <div className="checkbox-row">
                     {(['email', 'sms', 'whatsapp'] as Channel[]).map((ch) => (
-                      <label key={ch}>
+                      <label key={ch} htmlFor={`notif-optout-${ch}`}>
                         <input
+                          id={`notif-optout-${ch}`}
                           type="checkbox"
                           checked={optOuts.includes(ch)}
                           onChange={() => handleToggleOptOut(ch)}
@@ -215,33 +225,35 @@ export function NotificationsPage({
               <div>
                 <div className="row-2">
                   <div className="form-group">
-                    <label>Schedule Date/Time (empty = immediate)</label>
+                    <label htmlFor="notif-sched">Schedule Date/Time (empty = immediate)</label>
                     <input
+                      id="notif-sched"
                       type="datetime-local"
                       value={scheduledLocal}
                       onChange={(e) => setScheduledLocal(e.target.value)}
                     />
                   </div>
                   <div className="form-group">
-                    <label>Customer Name Variable</label>
-                    <input value={varName} onChange={(e) => setVarName(e.target.value)} />
+                    <label htmlFor="notif-var-name">Customer Name Variable</label>
+                    <input id="notif-var-name" value={varName} onChange={(e) => setVarName(e.target.value)} />
                   </div>
                 </div>
 
                 <div className="row-2">
                   <div className="form-group">
-                    <label>Amount Variable</label>
-                    <input value={varAmount} onChange={(e) => setVarAmount(e.target.value)} />
+                    <label htmlFor="notif-var-amt">Amount Variable</label>
+                    <input id="notif-var-amt" value={varAmount} onChange={(e) => setVarAmount(e.target.value)} />
                   </div>
                   <div className="form-group">
-                    <label>Reference Variable</label>
-                    <input value={varRef} onChange={(e) => setVarRef(e.target.value)} />
+                    <label htmlFor="notif-var-ref">Reference Variable</label>
+                    <input id="notif-var-ref" value={varRef} onChange={(e) => setVarRef(e.target.value)} />
                   </div>
                 </div>
 
                 <div className="form-group">
-                  <label>Custom Subject (optional override)</label>
+                  <label htmlFor="notif-subj">Custom Subject (optional override)</label>
                   <input
+                    id="notif-subj"
                     placeholder="Overrides template subject"
                     value={customSubject}
                     onChange={(e) => setCustomSubject(e.target.value)}
@@ -249,8 +261,9 @@ export function NotificationsPage({
                 </div>
 
                 <div className="form-group">
-                  <label>Custom Message Content (optional override)</label>
+                  <label htmlFor="notif-body">Custom Message Content (optional override)</label>
                   <textarea
+                    id="notif-body"
                     rows={3}
                     placeholder="Leave empty to render selected template..."
                     value={customBody}
@@ -291,6 +304,7 @@ export function NotificationsPage({
           }}
         >
           <input
+            aria-label="Filter notifications by ID, email, or phone"
             placeholder="Search ID, email, phone..."
             value={search}
             onChange={(e) => {
@@ -299,6 +313,7 @@ export function NotificationsPage({
             }}
           />
           <select
+            aria-label="Filter by notification status"
             value={statusFilter}
             onChange={(e) => {
               setStatusFilter(e.target.value);
@@ -316,6 +331,7 @@ export function NotificationsPage({
             <option value="EXPIRED">EXPIRED</option>
           </select>
           <select
+            aria-label="Filter by delivered channel"
             value={channelFilter}
             onChange={(e) => {
               setChannelFilter(e.target.value);
@@ -328,6 +344,7 @@ export function NotificationsPage({
             <option value="email">Email</option>
           </select>
           <input
+            aria-label="Filter by creation date"
             type="date"
             value={dateFilter}
             onChange={(e) => {
@@ -355,8 +372,16 @@ export function NotificationsPage({
               </thead>
               <tbody>
                 {paged.map((j) => (
-                  <tr key={j.id} className="clickable" onClick={() => onSelectJob(j.id)}>
-                    <td className="mono">{j.id}</td>
+                  <tr key={j.id} className="clickable">
+                    <td className="mono">
+                      <button
+                        type="button"
+                        className="table-link-btn mono"
+                        onClick={() => onSelectJob(j.id)}
+                      >
+                        {j.id}
+                      </button>
+                    </td>
                     <td>{j.recipient.email ?? j.recipient.phone_sms ?? j.recipient.phone_whatsapp ?? '—'}</td>
                     <td>
                       <StatusBadge status={j.status} />
@@ -368,8 +393,7 @@ export function NotificationsPage({
                       {(j.status === 'SCHEDULED' || j.status === 'QUEUED' || j.status === 'RETRY_WAIT') && (
                         <button
                           className="btn btn-sm btn-danger"
-                          onClick={(e) => {
-                            e.stopPropagation();
+                          onClick={() => {
                             void pinguApi
                               .cancelNotification(j.id)
                               .then(() => {

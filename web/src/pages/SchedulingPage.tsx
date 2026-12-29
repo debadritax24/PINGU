@@ -86,22 +86,22 @@ export function SchedulingPage({
         </div>
         <form onSubmit={handleCreateSchedule}>
           <div className="form-group">
-            <label>Schedule Name</label>
-            <input value={name} onChange={(e) => setName(e.target.value)} required />
+            <label htmlFor="sch-name">Schedule Name</label>
+            <input id="sch-name" value={name} onChange={(e) => setName(e.target.value)} required />
           </div>
           <div className="row-2">
             <div className="form-group">
-              <label>Cron Expression (5-field)</label>
-              <input value={cron} onChange={(e) => setCron(e.target.value)} required />
+              <label htmlFor="sch-cron">Cron Expression (5-field)</label>
+              <input id="sch-cron" value={cron} onChange={(e) => setCron(e.target.value)} required />
             </div>
             <div className="form-group">
-              <label>Timezone (IANA)</label>
-              <input value={timezone} onChange={(e) => setTimezone(e.target.value)} required />
+              <label htmlFor="sch-tz">Timezone (IANA)</label>
+              <input id="sch-tz" value={timezone} onChange={(e) => setTimezone(e.target.value)} required />
             </div>
           </div>
           <div className="form-group">
-            <label>Fallback Policy</label>
-            <select value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
+            <label htmlFor="sch-policy">Fallback Policy</label>
+            <select id="sch-policy" value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
               {policies.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -110,8 +110,8 @@ export function SchedulingPage({
             </select>
           </div>
           <div className="form-group">
-            <label>Template</label>
-            <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+            <label htmlFor="sch-tpl">Template</label>
+            <select id="sch-tpl" value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
               <option value="">None</option>
               {templates.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -122,12 +122,12 @@ export function SchedulingPage({
           </div>
           <div className="row-2">
             <div className="form-group">
-              <label>Recipient Email</label>
-              <input value={email} onChange={(e) => setEmail(e.target.value)} />
+              <label htmlFor="sch-email">Recipient Email</label>
+              <input id="sch-email" value={email} onChange={(e) => setEmail(e.target.value)} />
             </div>
             <div className="form-group">
-              <label>Recipient Phone</label>
-              <input value={phoneSms} onChange={(e) => setPhoneSms(e.target.value)} />
+              <label htmlFor="sch-phone">Recipient Phone</label>
+              <input id="sch-phone" value={phoneSms} onChange={(e) => setPhoneSms(e.target.value)} />
             </div>
           </div>
           <button className="btn" type="submit" style={{ width: '100%' }}>
@@ -217,24 +217,28 @@ export function SchedulingPage({
                 </thead>
                 <tbody>
                   {upcomingJobs.map((j) => (
-                    <tr key={j.id} className="clickable" onClick={() => onSelectJob(j.id)}>
-                      <td className="mono">{j.id}</td>
+                    <tr key={j.id} className="clickable">
+                      <td className="mono">
+                        <button
+                          type="button"
+                          className="table-link-btn mono"
+                          onClick={() => onSelectJob(j.id)}
+                        >
+                          {j.id}
+                        </button>
+                      </td>
                       <td>{new Date(j.scheduled_at).toLocaleString()}</td>
                       <td>{j.recipient.timezone ?? 'UTC'}</td>
                       <td style={{ display: 'flex', gap: 6 }}>
                         <button
                           className="btn btn-sm btn-ghost"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleReschedule(j);
-                          }}
+                          onClick={() => void handleReschedule(j)}
                         >
                           +10m
                         </button>
                         <button
                           className="btn btn-sm btn-danger"
-                          onClick={(e) => {
-                            e.stopPropagation();
+                          onClick={() => {
                             void pinguApi
                               .cancelNotification(j.id)
                               .then(() => {
@@ -264,15 +268,16 @@ export function SchedulingPage({
           ) : (
             <div className="timeline-list">
               {expiredOrCanceled.slice(0, 6).map((j) => (
-                <div
+                <button
                   key={j.id}
-                  className="timeline-item"
-                  style={{ display: 'flex', justifyContent: 'space-between', cursor: 'pointer' }}
+                  type="button"
+                  className="timeline-item row-action-btn"
+                  style={{ display: 'flex', justifyContent: 'space-between' }}
                   onClick={() => onSelectJob(j.id)}
                 >
                   <span className="mono">{j.id}</span>
                   <StatusBadge status={j.status} />
-                </div>
+                </button>
               ))}
             </div>
           )}

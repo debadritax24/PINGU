@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import { CHANNEL_ADAPTERS, extractProviderMessageId } from '../adapters/channelAdapters.ts';
+import { resolveInboundProvider, validateOutboundWebhookUrl } from '../api/security.ts';
 import type { PinguDatabase } from '../db/database.ts';
 import { DEFAULT_TENANT_ID } from '../db/database.ts';
+import {
+  ConflictError,
+  NoEligibleChannelError,
+  NotFoundError,
+  ValidationError,
+} from '../errors.ts';
 import type {
   Channel,
   DeliveryAttempt,
@@ -11,7 +18,7 @@ import type {
   RecipientInfo,
 } from '../types.ts';
 import type { ProviderCircuitBreaker } from './circuitBreaker.ts';
-import { computeNextRunAfter, getLocalHour } from './cron.ts';
+import { computeNextQuietHoursEnd, computeNextRunAfter, getLocalHour } from './cron.ts';
 
 export interface OrchestratorOptions {
   pollIntervalMs?: number;
@@ -19,6 +26,10 @@ export interface OrchestratorOptions {
   timeScaleMs?: number;
   /** Optional hook invoked when PINGU emits an outbound webhook event. */
   onOutboundEvent?: (event: OutboundWebhookEvent) => void | Promise<void>;
+  /** Optional custom fetch implementation for outbound webhooks. */
+  outboundFetch?: typeof globalThis.fetch;
+  /** Timeout in ms for outbound webhook HTTP requests (default 5000). */
+  outboundWebhookTimeoutMs?: number;
 }
 
 export interface OutboundWebhookEvent {
@@ -29,7 +40,6 @@ export interface OutboundWebhookEvent {
     | 'notification.failed'
     | 'notification.expired';
   timestamp: string;
-  signature: string;
   data: Record<string, unknown>;
 }
 
@@ -53,12 +63,17 @@ export class NotificationOrchestrator {
   private readonly pollIntervalMs: number;
   private readonly timeScaleMs: number;
   private readonly onOutboundEvent?: (event: OutboundWebhookEvent) => void | Promise<void>;
+  private readonly outboundFetch: typeof globalThis.fetch;
+  private readonly outboundWebhookTimeoutMs: number;
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private readonly activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly jobLocks = new Map<string, Promise<void>>();
+  private readonly pendingWebhooks = new Set<Promise<void>>();
+  private readonly outboundAbortControllers = new Set<AbortController>();
   private readonly workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
   private stopped = false;
+  private isTicking = false;
 
   constructor(
     db: PinguDatabase,
@@ -70,6 +85,8 @@ export class NotificationOrchestrator {
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
     this.timeScaleMs = options.timeScaleMs ?? 1000;
     this.onOutboundEvent = options.onOutboundEvent;
+    this.outboundFetch = options.outboundFetch ?? globalThis.fetch;
+    this.outboundWebhookTimeoutMs = options.outboundWebhookTimeoutMs ?? 5000;
   }
 
   public start(): void {
@@ -152,7 +169,14 @@ export class NotificationOrchestrator {
       clearTimeout(timer);
     }
     this.activeTimers.clear();
-    await Promise.allSettled(Array.from(this.jobLocks.values()));
+    for (const controller of this.outboundAbortControllers) {
+      controller.abort(new Error('Orchestrator stopping'));
+    }
+    this.outboundAbortControllers.clear();
+    await Promise.allSettled([
+      ...Array.from(this.jobLocks.values()),
+      ...Array.from(this.pendingWebhooks),
+    ]);
   }
 
   private async withJobLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
@@ -175,17 +199,29 @@ export class NotificationOrchestrator {
     }
   }
 
-  private async withJobLease(jobId: string, fn: () => Promise<void>): Promise<void> {
-    await this.withJobLock(jobId, async () => {
+  private async withJobLease<T>(
+    jobId: string,
+    fn: () => Promise<T>
+  ): Promise<{ acquired: true; result: T } | { acquired: false }> {
+    return this.withJobLock(jobId, async () => {
       if (!this.db.claimJobLease(jobId, this.workerId)) {
-        return;
+        return { acquired: false };
       }
       try {
-        await fn();
+        const result = await fn();
+        return { acquired: true, result };
       } finally {
         this.db.releaseJobLease(jobId, this.workerId);
       }
     });
+  }
+
+  private clearAllJobTimers(jobId: string): void {
+    this.clearTimer(`dispatch:${jobId}`);
+    this.clearTimer(`retry:${jobId}`);
+    for (const att of this.db.listAttemptsForJob(jobId)) {
+      this.clearTimer(`ack:${att.id}`);
+    }
   }
 
   private scheduleTimer(key: string, delayMs: number, fn: () => Promise<void>): void {
@@ -225,20 +261,14 @@ export class NotificationOrchestrator {
     }
 
     const policy = this.db.getPolicy(input.policy_id);
-    if (!policy) {
-      const err = new Error(`Fallback policy "${input.policy_id}" not found`);
-      (err as Error & { code: string; statusCode: number }).code = 'NOT_FOUND';
-      (err as Error & { code: string; statusCode: number }).statusCode = 404;
-      throw err;
+    if (!policy || policy.tenant_id !== tenantId) {
+      throw new NotFoundError(`Fallback policy "${input.policy_id}" not found`);
     }
 
     if (input.template_id) {
       const tpl = this.db.getTemplate(input.template_id);
-      if (!tpl) {
-        const err = new Error(`Template "${input.template_id}" not found`);
-        (err as Error & { code: string; statusCode: number }).code = 'NOT_FOUND';
-        (err as Error & { code: string; statusCode: number }).statusCode = 404;
-        throw err;
+      if (!tpl || tpl.tenant_id !== tenantId) {
+        throw new NotFoundError(`Template "${input.template_id}" not found`);
       }
     }
 
@@ -252,22 +282,25 @@ export class NotificationOrchestrator {
     });
 
     if (!hasEligibleChannel) {
-      const err = new Error(
+      throw new NoEligibleChannelError(
         'Recipient has no valid, non-opted-out contact details matching any channel in the policy'
       );
-      (err as Error & { code: string; statusCode: number }).code = 'NO_ELIGIBLE_CHANNEL';
-      (err as Error & { code: string; statusCode: number }).statusCode = 422;
-      throw err;
     }
 
     const now = new Date();
     const nowIso = now.toISOString();
     const targetDate = input.scheduled_at ? new Date(input.scheduled_at) : now;
     if (Number.isNaN(targetDate.getTime())) {
-      const err = new Error('Invalid scheduled_at timestamp');
-      (err as Error & { code: string; statusCode: number }).code = 'INVALID_REQUEST';
-      (err as Error & { code: string; statusCode: number }).statusCode = 400;
-      throw err;
+      throw new ValidationError('Invalid scheduled_at timestamp');
+    }
+
+    let expiresIso: string | null = null;
+    if (input.expires_at) {
+      const parsedExp = new Date(input.expires_at);
+      if (Number.isNaN(parsedExp.getTime())) {
+        throw new ValidationError('Invalid expires_at timestamp');
+      }
+      expiresIso = parsedExp.toISOString();
     }
 
     const isFuture = targetDate.getTime() - now.getTime() > 1000;
@@ -295,13 +328,27 @@ export class NotificationOrchestrator {
       ack_deadline_at: null,
       lease_owner: null,
       lease_expires_at: null,
-      expires_at: input.expires_at ? new Date(input.expires_at).toISOString() : null,
+      expires_at: expiresIso,
       completed_at: null,
       created_at: nowIso,
       updated_at: nowIso,
     };
 
-    this.db.insertJob(job);
+    try {
+      this.db.insertJob(job);
+    } catch (err) {
+      if (
+        input.idempotency_key &&
+        err instanceof Error &&
+        err.message.includes('UNIQUE constraint')
+      ) {
+        const existing = this.db.getJobByIdempotency(tenantId, input.idempotency_key);
+        if (existing) {
+          return { job: existing, deduplicated: true };
+        }
+      }
+      throw err;
+    }
     this.db.appendLog({
       job_id: job.id,
       event_type: isFuture ? 'SCHEDULED' : 'CREATED',
@@ -325,24 +372,17 @@ export class NotificationOrchestrator {
   }
 
   public async cancelNotification(jobId: string): Promise<NotificationJob> {
-    return this.withJobLock(jobId, async () => {
+    const lease = await this.withJobLease(jobId, async () => {
       const job = this.db.getJob(jobId);
       if (!job) {
-        const err = new Error(`Notification "${jobId}" not found`);
-        (err as Error & { code: string; statusCode: number }).code = 'NOT_FOUND';
-        (err as Error & { code: string; statusCode: number }).statusCode = 404;
-        throw err;
+        throw new NotFoundError(`Notification "${jobId}" not found`);
       }
 
       if (job.status !== 'SCHEDULED' && job.status !== 'QUEUED' && job.status !== 'RETRY_WAIT') {
-        const err = new Error(`Cannot cancel notification in status "${job.status}"`);
-        (err as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
-        (err as Error & { code: string; statusCode: number }).statusCode = 409;
-        throw err;
+        throw new ConflictError(`Cannot cancel notification in status "${job.status}"`);
       }
 
-      this.clearTimer(`dispatch:${job.id}`);
-      this.clearTimer(`retry:${job.id}`);
+      this.clearAllJobTimers(job.id);
       const nowIso = new Date().toISOString();
       this.db.updateJobState(job.id, {
         status: 'CANCELED',
@@ -358,31 +398,28 @@ export class NotificationOrchestrator {
 
       return this.db.getJob(job.id)!;
     });
+    if (!lease.acquired) {
+      throw new ConflictError(`Notification "${jobId}" is currently locked by another worker`);
+    }
+    return lease.result;
   }
 
   public async rescheduleNotification(jobId: string, scheduledAt: string): Promise<NotificationJob> {
-    return this.withJobLock(jobId, async () => {
+    const lease = await this.withJobLease(jobId, async () => {
       const job = this.db.getJob(jobId);
       if (!job) {
-        const err = new Error(`Notification "${jobId}" not found`);
-        (err as Error & { code: string; statusCode: number }).code = 'NOT_FOUND';
-        (err as Error & { code: string; statusCode: number }).statusCode = 404;
-        throw err;
+        throw new NotFoundError(`Notification "${jobId}" not found`);
       }
 
       if (job.status !== 'SCHEDULED') {
-        const err = new Error(`Only SCHEDULED notifications can be rescheduled (current: ${job.status})`);
-        (err as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
-        (err as Error & { code: string; statusCode: number }).statusCode = 409;
-        throw err;
+        throw new ConflictError(
+          `Only SCHEDULED notifications can be rescheduled (current: ${job.status})`
+        );
       }
 
       const parsed = new Date(scheduledAt);
       if (Number.isNaN(parsed.getTime())) {
-        const err = new Error('Invalid scheduled_at timestamp');
-        (err as Error & { code: string; statusCode: number }).code = 'INVALID_REQUEST';
-        (err as Error & { code: string; statusCode: number }).statusCode = 400;
-        throw err;
+        throw new ValidationError('Invalid scheduled_at timestamp');
       }
 
       const iso = parsed.toISOString();
@@ -395,57 +432,72 @@ export class NotificationOrchestrator {
 
       return this.db.getJob(job.id)!;
     });
+    if (!lease.acquired) {
+      throw new ConflictError(`Notification "${jobId}" is currently locked by another worker`);
+    }
+    return lease.result;
   }
 
   public async tickScheduler(): Promise<void> {
-    if (this.stopped) return;
-    const now = new Date();
-    const nowIso = now.toISOString();
+    if (this.stopped || this.isTicking) return;
+    this.isTicking = true;
+    try {
+      const now = new Date();
+      const nowIso = now.toISOString();
 
-    // 1. Atomically claim and advance due recurring schedules
-    const claimedSchedules = this.db.claimDueRecurringSchedules(nowIso, (sched) =>
-      computeNextRunAfter(sched.cron_expression, now, sched.timezone).toISOString()
-    );
-    for (const { schedule: sched, slotRunAt } of claimedSchedules) {
-      try {
-        await this.scheduleNotification({
-          tenant_id: sched.tenant_id,
-          idempotency_key: `cron:${sched.id}:${slotRunAt}`,
-          policy_id: sched.policy_id,
-          template_id: sched.template_id,
-          recurring_schedule_id: sched.id,
-          recipient: sched.recipient,
-          variables: sched.payload.variables,
-          message_override: sched.payload.message_override,
-          metadata: { recurring_schedule_id: sched.id, slot_run_at: slotRunAt },
+      // 1. Atomically claim and advance due recurring schedules
+      const claimedSchedules = this.db.claimDueRecurringSchedules(nowIso, (sched) =>
+        computeNextRunAfter(sched.cron_expression, now, sched.timezone).toISOString()
+      );
+      for (const { schedule: sched, slotRunAt } of claimedSchedules) {
+        try {
+          await this.scheduleNotification({
+            tenant_id: sched.tenant_id,
+            idempotency_key: `cron:${sched.id}:${slotRunAt}`,
+            policy_id: sched.policy_id,
+            template_id: sched.template_id,
+            recurring_schedule_id: sched.id,
+            recipient: sched.recipient,
+            variables: sched.payload.variables,
+            message_override: sched.payload.message_override,
+            metadata: { recurring_schedule_id: sched.id, slot_run_at: slotRunAt },
+          });
+        } catch {
+          // Keep scheduler loop resilient
+        }
+      }
+
+      // 2. Atomically claim due one-off scheduled and retry jobs and dispatch concurrently
+      const claimedJobs = this.db.claimDueJobs(nowIso);
+      for (const job of claimedJobs) {
+        this.db.appendLog({
+          job_id: job.id,
+          event_type: 'SCHEDULE_TRIGGERED',
+          details: { scheduled_at: job.scheduled_at },
         });
-      } catch {
-        // Keep scheduler loop resilient
       }
-    }
-
-    // 2. Atomically claim due one-off scheduled and retry jobs
-    const claimedJobs = this.db.claimDueJobs(nowIso);
-    for (const job of claimedJobs) {
-      this.db.appendLog({
-        job_id: job.id,
-        event_type: 'SCHEDULE_TRIGGERED',
-        details: { scheduled_at: job.scheduled_at },
-      });
-      await this.processJobStep(job.id);
-    }
-
-    // 3. Process any durable ACK deadlines that expired while timers weren't active
-    const expiredAckJobs = this.db.findExpiredAckJobs(nowIso);
-    for (const job of expiredAckJobs) {
-      const attempt = this.db.getLatestAwaitingAttempt(job.id);
-      if (attempt) {
-        await this.handleAckTimeout(job.id, attempt.id);
+      if (claimedJobs.length > 0) {
+        await Promise.allSettled(claimedJobs.map((job) => this.processJobStep(job.id)));
       }
-    }
 
-    // 4. Auto-reconcile RECONCILIATION_REQUIRED jobs via provider status lookup (getStatus)
-    await this.reconcilePendingJobs();
+      // 3. Process any durable ACK deadlines that expired while timers weren't active
+      const expiredAckJobs = this.db.findExpiredAckJobs(nowIso);
+      if (expiredAckJobs.length > 0) {
+        await Promise.allSettled(
+          expiredAckJobs.map(async (job) => {
+            const attempt = this.db.getLatestAwaitingAttempt(job.id);
+            if (attempt) {
+              await this.handleAckTimeout(job.id, attempt.id);
+            }
+          })
+        );
+      }
+
+      // 4. Auto-reconcile RECONCILIATION_REQUIRED jobs via provider status lookup (getStatus)
+      await this.reconcilePendingJobs();
+    } finally {
+      this.isTicking = false;
+    }
   }
 
   public async reconcilePendingJobs(): Promise<void> {
@@ -473,19 +525,34 @@ export class NotificationOrchestrator {
       const job = this.db.getJob(jobId);
       if (!job) return;
 
-      // Terminal guard
+      // Terminal & non-dispatchable state guards
       if (
         job.status === 'DELIVERED' ||
         job.status === 'FAILED' ||
         job.status === 'CANCELED' ||
         job.status === 'EXPIRED' ||
-        job.status === 'RECONCILIATION_REQUIRED'
+        job.status === 'RECONCILIATION_REQUIRED' ||
+        job.status === 'AWAITING_ACK'
       ) {
         return;
       }
 
+      const isExpired = Boolean(job.expires_at && Date.now() >= new Date(job.expires_at).getTime());
+
+      if (job.status === 'SCHEDULED' && !isExpired) {
+        if (Date.now() + 500 < new Date(job.scheduled_at).getTime()) {
+          return;
+        }
+      }
+
+      if (job.status === 'RETRY_WAIT' && !isExpired && job.next_retry_at) {
+        if (Date.now() + 50 < new Date(job.next_retry_at).getTime()) {
+          return;
+        }
+      }
+
       // Expiration guard
-      if (job.expires_at && Date.now() >= new Date(job.expires_at).getTime()) {
+      if (isExpired) {
         const nowIso = new Date().toISOString();
         this.db.updateJobState(job.id, {
           status: 'EXPIRED',
@@ -498,7 +565,7 @@ export class NotificationOrchestrator {
           details: { expires_at: job.expires_at },
           occurred_at: nowIso,
         });
-        await this.emitOutboundWebhook(job.tenant_id, 'notification.expired', {
+        this.enqueueOutboundWebhook(job.tenant_id, 'notification.expired', {
           notification_id: job.id,
           expires_at: job.expires_at,
         });
@@ -518,10 +585,10 @@ export class NotificationOrchestrator {
       // Quiet hours guard (08:00 - 21:00 recipient local time) for non-CRITICAL policies
       if (policy.respect_quiet_hours && policy.priority !== 'CRITICAL') {
         const tz = job.recipient.timezone ?? 'UTC';
-        const localHour = getLocalHour(new Date(), tz);
+        const nowDate = new Date();
+        const localHour = getLocalHour(nowDate, tz);
         if (localHour < 8 || localHour >= 21) {
-          const deferDate = new Date(Date.now() + (localHour >= 21 ? (24 - localHour + 8) : (8 - localHour)) * 3600_000);
-          deferDate.setUTCMinutes(0, 0, 0);
+          const deferDate = computeNextQuietHoursEnd(nowDate, tz);
           this.db.updateJobState(job.id, {
             status: 'SCHEDULED',
             scheduled_at: deferDate.toISOString(),
@@ -543,6 +610,7 @@ export class NotificationOrchestrator {
 
       while (stepIndex < policy.steps.length) {
         const step = policy.steps[stepIndex];
+        if (!step) break;
         const channel = step.channel;
         const adapter = CHANNEL_ADAPTERS[channel];
         const nowIso = new Date().toISOString();
@@ -557,12 +625,12 @@ export class NotificationOrchestrator {
           this.recordSkippedAttempt(job.id, step.step_order, channel, step.provider_config_id, step.provider_name, reason);
           stepIndex += 1;
           retryCount = 0;
-          await this.logFallbackIfNext(job.tenant_id, job.id, policy.steps, stepIndex - 1, reason, reason);
+          this.logFallbackIfNext(job.tenant_id, job.id, policy.steps, stepIndex - 1, reason, reason);
           continue;
         }
 
-        // 2. Circuit breaker check
-        if (this.breaker.isOpen(step.provider_config_id)) {
+        // 2. Circuit breaker check (single probe when HALF_OPEN)
+        if (!this.breaker.tryAcquireDispatch(step.provider_config_id)) {
           this.recordSkippedAttempt(
             job.id,
             step.step_order,
@@ -573,7 +641,7 @@ export class NotificationOrchestrator {
           );
           stepIndex += 1;
           retryCount = 0;
-          await this.logFallbackIfNext(job.tenant_id, job.id, policy.steps, stepIndex - 1, 'PROVIDER_OUTAGE', 'CIRCUIT_OPEN');
+          this.logFallbackIfNext(job.tenant_id, job.id, policy.steps, stepIndex - 1, 'PROVIDER_OUTAGE', 'CIRCUIT_OPEN');
           continue;
         }
 
@@ -584,7 +652,13 @@ export class NotificationOrchestrator {
         const simMode = this.breaker.getSimulationMode(step.provider_config_id);
         const adapterMode = adapter.getMode();
         const credOverrides = this.db.getDecryptedProviderCredentials(job.tenant_id, channel);
-        const result = await adapter.send(message, simMode, attemptNumber, attemptId, credOverrides);
+        let result;
+        try {
+          result = await adapter.send(message, simMode, attemptNumber, attemptId, credOverrides);
+        } catch (err) {
+          this.breaker.releaseProbe(step.provider_config_id);
+          throw err;
+        }
 
         if (result.outcome === 'DELIVERED_SYNC') {
           this.breaker.recordSuccess(step.provider_config_id);
@@ -631,7 +705,7 @@ export class NotificationOrchestrator {
             },
             occurred_at: nowIso,
           });
-          await this.emitOutboundWebhook(job.tenant_id, 'notification.delivered', {
+          this.enqueueOutboundWebhook(job.tenant_id, 'notification.delivered', {
             notification_id: job.id,
             channel,
             provider_msg_id: result.providerMsgId,
@@ -693,6 +767,7 @@ export class NotificationOrchestrator {
 
         // 4. Uncertain outcome -> pause for reconciliation instead of risking duplicate delivery
         if (result.errorClass === 'UNKNOWN') {
+          this.breaker.releaseProbe(step.provider_config_id);
           const attempt: DeliveryAttempt = {
             id: attemptId,
             job_id: job.id,
@@ -834,7 +909,7 @@ export class NotificationOrchestrator {
 
         stepIndex += 1;
         retryCount = 0;
-        await this.logFallbackIfNext(
+        this.logFallbackIfNext(
           job.tenant_id,
           job.id,
           policy.steps,
@@ -861,7 +936,7 @@ export class NotificationOrchestrator {
         details: { reason: 'ALL_CHANNELS_EXHAUSTED' },
         occurred_at: doneIso,
       });
-      await this.emitOutboundWebhook(job.tenant_id, 'notification.failed', {
+      this.enqueueOutboundWebhook(job.tenant_id, 'notification.failed', {
         notification_id: job.id,
         reason: 'ALL_CHANNELS_EXHAUSTED',
       });
@@ -872,17 +947,26 @@ export class NotificationOrchestrator {
     providerName: string,
     body: Record<string, unknown>
   ): Promise<{ matched: boolean; job_id?: string; action: string }> {
+    const resolvedProvider = resolveInboundProvider(providerName);
+    if (!resolvedProvider) {
+      throw new ValidationError(`Unsupported webhook provider "${providerName}"`);
+    }
+
     const providerMsgId = extractProviderMessageId(body);
     if (!providerMsgId) {
-      const err = new Error('Missing provider message ID in webhook payload');
-      (err as Error & { code: string; statusCode: number }).code = 'INVALID_REQUEST';
-      (err as Error & { code: string; statusCode: number }).statusCode = 400;
-      throw err;
+      throw new ValidationError('Missing provider message ID in webhook payload');
     }
 
     const attempt = this.db.getAttemptByProviderMsgId(providerMsgId);
     if (!attempt) {
       return { matched: false, action: 'UNMATCHED_PROVIDER_MSG_ID' };
+    }
+
+    if (attempt.channel !== resolvedProvider.channel) {
+      throw new ValidationError(
+        `Webhook provider "${providerName}" does not match attempt channel "${attempt.channel}"`,
+        'PROVIDER_MISMATCH'
+      );
     }
 
     const adapter = CHANNEL_ADAPTERS[attempt.channel];
@@ -903,32 +987,41 @@ export class NotificationOrchestrator {
       return { matched: true, job_id: attempt.job_id, action: 'DUPLICATE_WEBHOOK_IGNORED' };
     }
 
+    if (receipt.status === 'pending') {
+      return { matched: true, job_id: attempt.job_id, action: 'NON_TERMINAL_IGNORED' };
+    }
+
     let action = 'NO_OP';
     let shouldAdvance = false;
 
-    await this.withJobLock(attempt.job_id, async () => {
+    const lease = await this.withJobLease(attempt.job_id, async () => {
       const job = this.db.getJob(attempt.job_id);
       const freshAttempt = this.db.getAttempt(attempt.id);
       if (!job || !freshAttempt) return;
 
-      this.clearTimer(`ack:${attempt.id}`);
       const nowIso = new Date().toISOString();
 
       if (receipt.status === 'delivered') {
-        if (job.status === 'DELIVERED') {
+        if (
+          job.status === 'DELIVERED' ||
+          job.status === 'FAILED' ||
+          job.status === 'CANCELED' ||
+          job.status === 'EXPIRED'
+        ) {
           this.db.updateAttempt(attempt.id, { status: 'LATE_DELIVERED', updated_at: nowIso });
           this.db.appendLog({
             job_id: job.id,
             attempt_id: attempt.id,
             event_type: 'LATE_DELIVERY_IGNORED',
             channel: attempt.channel,
-            details: { provider: providerName, provider_msg_id: providerMsgId },
+            details: { provider: providerName, provider_msg_id: providerMsgId, job_status: job.status },
             occurred_at: nowIso,
           });
           action = 'LATE_DELIVERED_GUARD';
           return;
         }
 
+        this.clearAllJobTimers(job.id);
         if (attempt.provider_config_id) {
           this.breaker.recordSuccess(attempt.provider_config_id);
         }
@@ -949,7 +1042,7 @@ export class NotificationOrchestrator {
           details: { provider: providerName, provider_msg_id: providerMsgId, via: 'webhook' },
           occurred_at: nowIso,
         });
-        await this.emitOutboundWebhook(job.tenant_id, 'notification.delivered', {
+        this.enqueueOutboundWebhook(job.tenant_id, 'notification.delivered', {
           notification_id: job.id,
           channel: attempt.channel,
           provider_msg_id: providerMsgId,
@@ -970,12 +1063,67 @@ export class NotificationOrchestrator {
         return;
       }
 
+      this.clearTimer(`ack:${attempt.id}`);
       const errorClass: FailureClass = receipt.errorClass ?? 'PERMANENT_RECIPIENT';
       if (attempt.provider_config_id) {
         this.breaker.recordFailure(
           attempt.provider_config_id,
-          errorClass === 'TRANSIENT' || errorClass === 'PROVIDER_OUTAGE'
+          errorClass === 'TRANSIENT' ||
+            errorClass === 'PROVIDER_OUTAGE' ||
+            errorClass === 'RATE_LIMITED'
         );
+      }
+
+      const policy = this.db.getPolicy(job.policy_id);
+      const currentStep = policy?.steps[job.current_step_index];
+
+      if (
+        (errorClass === 'TRANSIENT' || errorClass === 'RATE_LIMITED') &&
+        currentStep &&
+        job.current_retry < currentStep.max_retries
+      ) {
+        const nextRetry = job.current_retry + 1;
+        const capSec = Math.min(
+          currentStep.max_backoff_sec,
+          currentStep.base_delay_sec * Math.pow(2, nextRetry - 1)
+        );
+        const jitteredSec = Math.max(1, Math.round(capSec * (0.25 + 0.75 * Math.random())));
+        const retryDelayMs = jitteredSec * this.timeScaleMs;
+        const nextRetryIso = new Date(Date.now() + retryDelayMs).toISOString();
+
+        this.db.updateAttempt(attempt.id, {
+          status: 'RETRY_SCHEDULED',
+          error_class: errorClass,
+          error_code: receipt.errorCode ?? 'WEBHOOK_FAILED',
+          error_message: receipt.errorMessage ?? 'Transient async failure reported by provider',
+          updated_at: nowIso,
+        });
+        this.db.updateJobState(job.id, {
+          status: 'RETRY_WAIT',
+          current_retry: nextRetry,
+          next_retry_at: nextRetryIso,
+          ack_deadline_at: null,
+          last_error: receipt.errorMessage ?? 'Transient async failure reported by provider',
+        });
+        this.db.appendLog({
+          job_id: job.id,
+          attempt_id: attempt.id,
+          event_type: 'RETRY_SCHEDULED',
+          channel: attempt.channel,
+          details: {
+            provider: providerName,
+            provider_msg_id: providerMsgId,
+            next_retry: nextRetry,
+            max_retries: currentStep.max_retries,
+            delay_sec: jitteredSec,
+            next_retry_at: nextRetryIso,
+            error_code: receipt.errorCode,
+          },
+          occurred_at: nowIso,
+        });
+        this.scheduleTimer(`retry:${job.id}`, retryDelayMs, () => this.processJobStep(job.id));
+        action = 'RETRY_SCHEDULED';
+        return;
       }
 
       this.db.updateAttempt(attempt.id, {
@@ -1000,10 +1148,9 @@ export class NotificationOrchestrator {
         occurred_at: nowIso,
       });
 
-      const policy = this.db.getPolicy(job.policy_id);
       const nextStep = job.current_step_index + 1;
       if (policy) {
-        await this.logFallbackIfNext(
+        this.logFallbackIfNext(
           job.tenant_id,
           job.id,
           policy.steps,
@@ -1025,6 +1172,10 @@ export class NotificationOrchestrator {
       action = 'FALLBACK_TRIGGERED';
     });
 
+    if (!lease.acquired) {
+      return { matched: true, job_id: attempt.job_id, action: 'LOCK_CONTENDED' };
+    }
+
     if (shouldAdvance) {
       await this.processJobStep(attempt.job_id);
     }
@@ -1035,7 +1186,7 @@ export class NotificationOrchestrator {
   public async handleAckTimeout(jobId: string, attemptId: string): Promise<void> {
     let shouldAdvance = false;
 
-    await this.withJobLock(jobId, async () => {
+    const lease = await this.withJobLease(jobId, async () => {
       const job = this.db.getJob(jobId);
       const attempt = this.db.getAttempt(attemptId);
       if (!job || !attempt) return;
@@ -1045,6 +1196,9 @@ export class NotificationOrchestrator {
       const nowIso = new Date().toISOString();
 
       if (policy && !policy.treat_unacked_as_failure) {
+        if (attempt.provider_config_id) {
+          this.breaker.recordSuccess(attempt.provider_config_id);
+        }
         this.db.updateAttempt(attempt.id, { status: 'DELIVERED', updated_at: nowIso });
         this.db.updateJobState(job.id, {
           status: 'DELIVERED',
@@ -1061,7 +1215,17 @@ export class NotificationOrchestrator {
           details: { via: 'ack_timeout_assumed_delivered' },
           occurred_at: nowIso,
         });
+        this.enqueueOutboundWebhook(job.tenant_id, 'notification.delivered', {
+          notification_id: job.id,
+          channel: attempt.channel,
+          provider_msg_id: attempt.provider_msg_id,
+          via: 'ack_timeout_assumed_delivered',
+        });
         return;
+      }
+
+      if (attempt.provider_config_id) {
+        this.breaker.recordFailure(attempt.provider_config_id, true);
       }
 
       this.db.updateAttempt(attempt.id, {
@@ -1081,7 +1245,7 @@ export class NotificationOrchestrator {
       });
 
       if (policy) {
-        await this.logFallbackIfNext(
+        this.logFallbackIfNext(
           job.tenant_id,
           job.id,
           policy.steps,
@@ -1102,7 +1266,7 @@ export class NotificationOrchestrator {
       shouldAdvance = true;
     });
 
-    if (shouldAdvance) {
+    if (lease.acquired && shouldAdvance) {
       await this.processJobStep(jobId);
     }
   }
@@ -1114,20 +1278,14 @@ export class NotificationOrchestrator {
   ): Promise<NotificationJob> {
     let shouldAdvance = false;
 
-    const result = await this.withJobLock(jobId, async () => {
+    const lease = await this.withJobLease(jobId, async () => {
       const job = this.db.getJob(jobId);
       if (!job) {
-        const err = new Error(`Notification "${jobId}" not found`);
-        (err as Error & { code: string; statusCode: number }).code = 'NOT_FOUND';
-        (err as Error & { code: string; statusCode: number }).statusCode = 404;
-        throw err;
+        throw new NotFoundError(`Notification "${jobId}" not found`);
       }
 
       if (job.status !== 'RECONCILIATION_REQUIRED') {
-        const err = new Error(`Notification is not awaiting reconciliation (status: ${job.status})`);
-        (err as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
-        (err as Error & { code: string; statusCode: number }).statusCode = 409;
-        throw err;
+        throw new ConflictError(`Notification is not awaiting reconciliation (status: ${job.status})`);
       }
 
       const attempt = this.db.getLatestAwaitingAttempt(job.id);
@@ -1155,6 +1313,12 @@ export class NotificationOrchestrator {
           details: { reason: reason ?? 'operator_reconciled' },
           occurred_at: nowIso,
         });
+        this.enqueueOutboundWebhook(job.tenant_id, 'notification.delivered', {
+          notification_id: job.id,
+          channel,
+          provider_msg_id: attempt?.provider_msg_id ?? null,
+          via: 'reconciled',
+        });
         return this.db.getJob(job.id)!;
       }
 
@@ -1167,7 +1331,7 @@ export class NotificationOrchestrator {
       }
       const policy = this.db.getPolicy(job.policy_id);
       if (policy) {
-        await this.logFallbackIfNext(
+        this.logFallbackIfNext(
           job.tenant_id,
           job.id,
           policy.steps,
@@ -1186,12 +1350,16 @@ export class NotificationOrchestrator {
       return this.db.getJob(job.id)!;
     });
 
+    if (!lease.acquired) {
+      throw new ConflictError(`Notification "${jobId}" is currently locked by another worker`);
+    }
+
     if (shouldAdvance) {
       await this.processJobStep(jobId);
       return this.db.getJob(jobId)!;
     }
 
-    return result;
+    return lease.result;
   }
 
   private recordSkippedAttempt(
@@ -1231,14 +1399,14 @@ export class NotificationOrchestrator {
     });
   }
 
-  private async logFallbackIfNext(
+  private logFallbackIfNext(
     tenantId: string,
     jobId: string,
     steps: Array<{ channel: Channel }>,
     failedStepIndex: number,
     reason: string,
     errorCode: string
-  ): Promise<void> {
+  ): void {
     const fromChannel = steps[failedStepIndex]?.channel;
     const toChannel = steps[failedStepIndex + 1]?.channel;
     if (!fromChannel || !toChannel) return;
@@ -1255,7 +1423,7 @@ export class NotificationOrchestrator {
       },
     });
 
-    await this.emitOutboundWebhook(tenantId, 'notification.fallback_triggered', {
+    this.enqueueOutboundWebhook(tenantId, 'notification.fallback_triggered', {
       notification_id: jobId,
       from_channel: fromChannel,
       to_channel: toChannel,
@@ -1264,42 +1432,85 @@ export class NotificationOrchestrator {
     });
   }
 
-  private async emitOutboundWebhook(
+  private enqueueOutboundWebhook(
     tenantId: string,
     eventType: OutboundWebhookEvent['event_type'],
     data: Record<string, unknown>
-  ): Promise<void> {
+  ): void {
     const tenant = this.db.getTenant(tenantId);
-    const timestamp = new Date().toISOString();
-    const secret = tenant?.webhook_secret ?? 'pingu_whsec_demo';
-    const payloadStr = JSON.stringify({ event_type: eventType, timestamp, data });
-    const sig = crypto.createHmac('sha256', secret).update(payloadStr).digest('hex');
-
     const event: OutboundWebhookEvent = {
       event_id: `evt_${crypto.randomBytes(6).toString('hex')}`,
       event_type: eventType,
-      timestamp,
-      signature: `v1=${sig}`,
+      timestamp: new Date().toISOString(),
       data,
     };
 
-    if (this.onOutboundEvent) {
-      await this.onOutboundEvent(event);
+    const webhookUrl = tenant?.webhook_url ?? null;
+    const secret = tenant?.webhook_secret ?? null;
+    if (!this.onOutboundEvent && (!webhookUrl || !secret || secret === 'pingu_whsec_demo')) {
+      return;
     }
 
-    if (tenant?.webhook_url) {
+    const task = this.deliverOutboundWebhook(event, webhookUrl, secret).finally(() => {
+      this.pendingWebhooks.delete(task);
+    });
+    this.pendingWebhooks.add(task);
+  }
+
+  private async deliverOutboundWebhook(
+    event: OutboundWebhookEvent,
+    webhookUrl: string | null,
+    secret: string | null
+  ): Promise<void> {
+    // Yield to ensure network I/O always runs outside job locks and DB leases
+    await Promise.resolve();
+
+    if (this.onOutboundEvent) {
       try {
-        await fetch(tenant.webhook_url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-PINGU-Signature': `t=${Math.floor(Date.now() / 1000)},${event.signature}`,
-          },
-          body: JSON.stringify(event),
-        });
+        await this.onOutboundEvent(event);
       } catch {
-        // Non-blocking outbound webhook delivery in MVP
+        // Non-blocking outbound hook
       }
+    }
+
+    if (this.stopped || !webhookUrl || !secret || secret === 'pingu_whsec_demo') {
+      return;
+    }
+
+    const controller = new AbortController();
+    this.outboundAbortControllers.add(controller);
+    try {
+      const check = await validateOutboundWebhookUrl(webhookUrl, { resolveDns: true });
+      if (!check.ok) {
+        return;
+      }
+
+      const rawBody = JSON.stringify(event);
+      const unixTs = Math.floor(Date.now() / 1000);
+      const sig = crypto
+        .createHmac('sha256', secret)
+        .update(`${unixTs}.${rawBody}`)
+        .digest('hex');
+
+      const signal = AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(this.outboundWebhookTimeoutMs),
+      ]);
+
+      await this.outboundFetch(webhookUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-PINGU-Signature': `t=${unixTs},v1=${sig}`,
+        },
+        body: rawBody,
+        redirect: 'error',
+        signal,
+      });
+    } catch {
+      // Non-blocking outbound webhook delivery
+    } finally {
+      this.outboundAbortControllers.delete(controller);
     }
   }
 }

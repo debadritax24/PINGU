@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export function runOnlineBackup(
   sourceDbPath = process.env['PINGU_DB_PATH'] || path.resolve(process.cwd(), 'data', 'pingu.db'),
@@ -17,6 +18,7 @@ export function runOnlineBackup(
 
   const db = new DatabaseSync(sourceDbPath);
   try {
+    db.exec('PRAGMA busy_timeout = 5000;');
     const escaped = destPath.replace(/'/g, "''");
     db.exec(`VACUUM INTO '${escaped}';`);
   } finally {
@@ -38,7 +40,11 @@ export function runOnlineBackup(
   return destPath;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isCliEntry =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isCliEntry) {
   const out = runOnlineBackup();
   console.log(`PINGU SQLite online backup created: ${out}`);
 }

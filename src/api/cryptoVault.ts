@@ -19,10 +19,10 @@ export function encryptSecretJson(payload: Record<string, string>): string {
 
 export function decryptSecretJson(token: string): Record<string, string> {
   const parts = token.split('.');
-  if (parts.length !== 3) {
+  const [ivB64, tagB64, dataB64] = parts;
+  if (parts.length !== 3 || !ivB64 || !tagB64 || !dataB64) {
     throw new Error('Malformed encrypted credential payload');
   }
-  const [ivB64, tagB64, dataB64] = parts;
   const iv = Buffer.from(ivB64, 'base64');
   const tag = Buffer.from(tagB64, 'base64');
   const data = Buffer.from(dataB64, 'base64');

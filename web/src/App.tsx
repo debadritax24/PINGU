@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  getApiKey,
   pinguApi,
   type AnalyticsSummary,
   type ApiKeyRecord,
@@ -124,8 +125,36 @@ const PAGE_LABELS: Record<PageId, { group: string; title: string; storyTitle: st
   },
 };
 
+const VALID_PAGES = new Set<PageId>([
+  'dashboard',
+  'notifications',
+  'details',
+  'scheduling',
+  'simulator',
+  'policies',
+  'providers',
+  'templates',
+  'analytics',
+  'logs',
+  'settings',
+]);
+
+function readPageFromHash(): PageId {
+  try {
+    const parts = window.location.hash.replace(/^#\/?/, '').split('/');
+    const raw = parts[0] as PageId;
+    if (raw === 'details' && !parts[1]) return 'notifications';
+    return VALID_PAGES.has(raw) ? raw : 'dashboard';
+  } catch {
+    return 'dashboard';
+  }
+}
+
 export default function App() {
-  const [page, setPage] = useState<PageId>('dashboard');
+  const [page, setPage] = useState<PageId>(() => {
+    if (!getApiKey()) return 'settings';
+    return readPageFromHash();
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -160,6 +189,25 @@ export default function App() {
   const selectedJobIdRef = useRef<string | null>(null);
   selectedJobIdRef.current = selectedJob?.id ?? null;
   const isRefreshingRef = useRef(false);
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      for (const timer of toastTimersRef.current) {
+        clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = readPageFromHash();
+      setPage(next);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -182,12 +230,19 @@ export default function App() {
   const notify = useCallback((type: ToastItem['type'], message: string) => {
     const id = `${Date.now()}_${Math.random()}`;
     setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(timer);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
+    toastTimersRef.current.add(timer);
   }, []);
 
   const refreshAll = useCallback(async () => {
+    if (!getApiKey()) {
+      setErrorMsg('No API key configured. Enter your Bearer API key in Settings & API Keys.');
+      setLoading(false);
+      return;
+    }
     if (isRefreshingRef.current) return;
     isRefreshingRef.current = true;
     try {
@@ -215,8 +270,19 @@ export default function App() {
       setSimulatorRuns(sim.items);
       setErrorMsg(null);
 
-      if (selectedJobIdRef.current) {
-        const fresh = await pinguApi.getJob(selectedJobIdRef.current);
+      const targetJobId =
+        selectedJobIdRef.current ??
+        (() => {
+          try {
+            const parts = window.location.hash.replace(/^#\/?/, '').split('/');
+            return parts[0] === 'details' ? parts[1] || null : null;
+          } catch {
+            return null;
+          }
+        })();
+
+      if (targetJobId) {
+        const fresh = await pinguApi.getJob(targetJobId);
         setSelectedJob(fresh);
       }
     } catch (err) {
@@ -228,7 +294,7 @@ export default function App() {
   }, []);
 
   const refreshLive = useCallback(async () => {
-    if (isRefreshingRef.current) return;
+    if (!getApiKey() || isRefreshingRef.current) return;
     isRefreshingRef.current = true;
     try {
       const [an, pr, jb, lg, sim] = await Promise.all([
@@ -245,8 +311,19 @@ export default function App() {
       setSimulatorRuns(sim.items);
       setErrorMsg(null);
 
-      if (selectedJobIdRef.current) {
-        const fresh = await pinguApi.getJob(selectedJobIdRef.current);
+      const targetJobId =
+        selectedJobIdRef.current ??
+        (() => {
+          try {
+            const parts = window.location.hash.replace(/^#\/?/, '').split('/');
+            return parts[0] === 'details' ? parts[1] || null : null;
+          } catch {
+            return null;
+          }
+        })();
+
+      if (targetJobId) {
+        const fresh = await pinguApi.getJob(targetJobId);
         setSelectedJob(fresh);
       }
     } catch (err) {
@@ -272,6 +349,11 @@ export default function App() {
       setSelectedJob(detail);
       setPage('details');
       setMobileNavOpen(false);
+      try {
+        window.location.hash = `#/details/${jobId}`;
+      } catch {
+        // ignore
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
@@ -280,6 +362,11 @@ export default function App() {
   const navigate = (next: PageId) => {
     setPage(next);
     setMobileNavOpen(false);
+    try {
+      window.location.hash = `#/${next}`;
+    } catch {
+      // ignore
+    }
   };
 
   const meta = PAGE_LABELS[page];

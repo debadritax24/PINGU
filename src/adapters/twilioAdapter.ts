@@ -1,4 +1,10 @@
 import crypto from 'node:crypto';
+import {
+  BaseDelegatingProviderAdapter,
+  classifyTransportException,
+  parseJsonResponseBody,
+  type FetchLike,
+} from './adapterUtils.ts';
 import type {
   AdapterSendOutcome,
   ChannelAdapter,
@@ -6,13 +12,9 @@ import type {
   RenderedChannelMessage,
 } from './channelAdapters.ts';
 import { getProviderTimeoutMs, getTwilioConfig } from './providerConfig.ts';
-import type { FetchLike } from './resendAdapter.ts';
 import type {
   FailureClass,
-  NotificationPayload,
-  NotificationTemplate,
   ProviderMode,
-  RecipientInfo,
   SimulationMode,
 } from '../types.ts';
 
@@ -27,34 +29,15 @@ const TWILIO_PERMANENT_RECIPIENT_CODES = new Set([
   30006, // Landline or unreachable carrier
 ]);
 
-export class TwilioSmsAdapter implements ChannelAdapter {
+export class TwilioSmsAdapter extends BaseDelegatingProviderAdapter {
   public readonly channel = 'sms' as const;
-  private readonly mockAdapter: ChannelAdapter;
-  private readonly fetchFn: FetchLike;
 
   constructor(mockAdapter: ChannelAdapter, fetchFn: FetchLike = globalThis.fetch) {
-    this.mockAdapter = mockAdapter;
-    this.fetchFn = fetchFn;
+    super(mockAdapter, fetchFn);
   }
 
   public getMode(): ProviderMode {
     return getTwilioConfig().mode;
-  }
-
-  public getContact(recipient: RecipientInfo): string | undefined {
-    return this.mockAdapter.getContact(recipient);
-  }
-
-  public validateContact(contact: string): { valid: boolean; reason?: string } {
-    return this.mockAdapter.validateContact(contact);
-  }
-
-  public renderPayload(
-    recipient: RecipientInfo,
-    payload: NotificationPayload,
-    template?: NotificationTemplate
-  ): RenderedChannelMessage {
-    return this.mockAdapter.renderPayload(recipient, payload, template);
   }
 
   public async send(
@@ -123,13 +106,7 @@ export class TwilioSmsAdapter implements ChannelAdapter {
       });
 
       const latencyMs = Date.now() - start;
-      const bodyText = await res.text();
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
-      } catch {
-        parsed = { message: bodyText };
-      }
+      const parsed = await parseJsonResponseBody(res);
 
       if (res.ok && typeof parsed['sid'] === 'string') {
         return {
@@ -141,27 +118,7 @@ export class TwilioSmsAdapter implements ChannelAdapter {
 
       return this.classifyHttpError(res.status, parsed, latencyMs);
     } catch (err) {
-      const latencyMs = Date.now() - start;
-      const name = err instanceof Error ? err.name : '';
-      const msg = err instanceof Error ? err.message : String(err);
-
-      if (name === 'TimeoutError' || name === 'AbortError' || msg.toLowerCase().includes('timeout')) {
-        return {
-          outcome: 'ERROR',
-          errorClass: 'UNKNOWN',
-          errorCode: 'TWILIO_TIMEOUT_UNCERTAIN',
-          errorMessage: `Twilio request timed out; delivery outcome uncertain: ${msg}`,
-          latencyMs,
-        };
-      }
-
-      return {
-        outcome: 'ERROR',
-        errorClass: 'TRANSIENT',
-        errorCode: 'TWILIO_NETWORK_ERROR',
-        errorMessage: `Twilio network error: ${msg}`,
-        latencyMs,
-      };
+      return classifyTransportException(err, 'Twilio', 'TWILIO', Date.now() - start);
     }
   }
 
@@ -292,10 +249,7 @@ export class TwilioSmsAdapter implements ChannelAdapter {
 
       return {
         providerMsgId: sid,
-        status: 'failed',
-        errorClass: 'TRANSIENT',
-        errorCode: `TWILIO_${status.toUpperCase()}`,
-        errorMessage: `Twilio non-terminal status "${status}"`,
+        status: 'pending',
       };
     }
 

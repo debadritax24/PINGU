@@ -3,7 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { decryptSecretJson, encryptSecretJson } from '../api/cryptoVault.ts';
+import { ConflictError, NotFoundError, ValidationError } from '../errors.ts';
+import { initializeSchema } from './schema.ts';
 import type {
+  AnalyticsSummary,
   ApiKeyRecord,
   ApiKeyRole,
   Channel,
@@ -26,6 +29,15 @@ import type {
 
 export const DEFAULT_TENANT_ID = 'ten_default_pingu';
 
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class PinguDatabase {
   public readonly db: DatabaseSync;
 
@@ -35,8 +47,9 @@ export class PinguDatabase {
     }
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.migrate();
+    initializeSchema(this.db);
     this.seedDefaults();
   }
 
@@ -44,303 +57,20 @@ export class PinguDatabase {
     this.db.close();
   }
 
-  private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS tenants (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        api_key_hash TEXT NOT NULL UNIQUE,
-        webhook_url TEXT,
-        webhook_secret TEXT,
-        created_at TEXT NOT NULL
-      );
+  private seedTenantProviders(tenantId: string, deterministicDefaultIds: boolean = false): void {
+    const now = new Date().toISOString();
+    const providers: Array<[string, Channel, string]> = [
+      [deterministicDefaultIds ? 'prv_meta_wa' : `prv_${crypto.randomBytes(6).toString('hex')}`, 'whatsapp', 'meta_wa'],
+      [deterministicDefaultIds ? 'prv_twilio_sms' : `prv_${crypto.randomBytes(6).toString('hex')}`, 'sms', 'twilio'],
+      [deterministicDefaultIds ? 'prv_aws_ses' : `prv_${crypto.randomBytes(6).toString('hex')}`, 'email', 'aws_ses'],
+    ];
 
-      CREATE TABLE IF NOT EXISTS provider_configs (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL REFERENCES tenants(id),
-        channel TEXT NOT NULL,
-        provider_name TEXT NOT NULL,
-        is_active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS fallback_policies (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL REFERENCES tenants(id),
-        name TEXT NOT NULL,
-        priority TEXT NOT NULL DEFAULT 'NORMAL',
-        treat_unacked_as_failure INTEGER NOT NULL DEFAULT 1,
-        respect_quiet_hours INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS fallback_policy_steps (
-        id TEXT PRIMARY KEY,
-        policy_id TEXT NOT NULL REFERENCES fallback_policies(id) ON DELETE CASCADE,
-        step_order INTEGER NOT NULL,
-        channel TEXT NOT NULL,
-        provider_config_id TEXT NOT NULL REFERENCES provider_configs(id),
-        max_retries INTEGER NOT NULL DEFAULT 2,
-        base_delay_sec INTEGER NOT NULL DEFAULT 15,
-        max_backoff_sec INTEGER NOT NULL DEFAULT 120,
-        ack_timeout_sec INTEGER NOT NULL DEFAULT 90,
-        UNIQUE(policy_id, step_order)
-      );
-
-      CREATE TABLE IF NOT EXISTS notification_templates (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL REFERENCES tenants(id),
-        slug TEXT NOT NULL,
-        name TEXT NOT NULL,
-        channel_variants_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE(tenant_id, slug)
-      );
-
-      CREATE TABLE IF NOT EXISTS recurring_schedules (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL REFERENCES tenants(id),
-        name TEXT NOT NULL,
-        cron_expression TEXT NOT NULL,
-        timezone TEXT NOT NULL DEFAULT 'UTC',
-        policy_id TEXT NOT NULL REFERENCES fallback_policies(id),
-        template_id TEXT REFERENCES notification_templates(id),
-        recipient_json TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        next_run_at TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'ACTIVE',
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS notification_jobs (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL REFERENCES tenants(id),
-        idempotency_key TEXT,
-        policy_id TEXT NOT NULL REFERENCES fallback_policies(id),
-        template_id TEXT REFERENCES notification_templates(id),
-        recurring_schedule_id TEXT REFERENCES recurring_schedules(id),
-        recipient_json TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        metadata_json TEXT NOT NULL DEFAULT '{}',
-        status TEXT NOT NULL,
-        current_step_index INTEGER NOT NULL DEFAULT 0,
-        current_retry INTEGER NOT NULL DEFAULT 0,
-        delivered_channel TEXT,
-        failure_reason TEXT,
-        scheduled_at TEXT NOT NULL,
-        expires_at TEXT,
-        completed_at TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency
-        ON notification_jobs(tenant_id, idempotency_key)
-        WHERE idempotency_key IS NOT NULL;
-
-      CREATE INDEX IF NOT EXISTS idx_jobs_scheduler
-        ON notification_jobs(status, scheduled_at);
-
-      CREATE TABLE IF NOT EXISTS delivery_attempts (
-        id TEXT PRIMARY KEY,
-        job_id TEXT NOT NULL REFERENCES notification_jobs(id) ON DELETE CASCADE,
-        step_order INTEGER NOT NULL,
-        attempt_number INTEGER NOT NULL,
-        channel TEXT NOT NULL,
-        provider_config_id TEXT REFERENCES provider_configs(id),
-        provider_name TEXT,
-        provider_msg_id TEXT,
-        status TEXT NOT NULL,
-        error_class TEXT,
-        error_code TEXT,
-        error_message TEXT,
-        latency_ms INTEGER,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_attempts_provider_msg
-        ON delivery_attempts(provider_msg_id)
-        WHERE provider_msg_id IS NOT NULL;
-
-      CREATE INDEX IF NOT EXISTS idx_attempts_job
-        ON delivery_attempts(job_id, created_at);
-
-      CREATE TABLE IF NOT EXISTS delivery_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        job_id TEXT NOT NULL REFERENCES notification_jobs(id) ON DELETE CASCADE,
-        attempt_id TEXT REFERENCES delivery_attempts(id) ON DELETE SET NULL,
-        event_type TEXT NOT NULL,
-        channel TEXT,
-        details_json TEXT NOT NULL DEFAULT '{}',
-        occurred_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_logs_job
-        ON delivery_logs(job_id, id);
-
-      CREATE INDEX IF NOT EXISTS idx_logs_occurred
-        ON delivery_logs(occurred_at DESC);
-
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        applied_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS provider_health (
-        provider_config_id TEXT PRIMARY KEY REFERENCES provider_configs(id) ON DELETE CASCADE,
-        circuit_state TEXT NOT NULL DEFAULT 'CLOSED',
-        simulation_mode TEXT NOT NULL DEFAULT 'NORMAL',
-        consecutive_failures INTEGER NOT NULL DEFAULT 0,
-        outcomes_json TEXT NOT NULL DEFAULT '[]',
-        opened_at TEXT,
-        last_success_at TEXT,
-        last_error_at TEXT,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS webhook_events (
-        id TEXT PRIMARY KEY,
-        provider_name TEXT NOT NULL,
-        external_event_id TEXT NOT NULL,
-        provider_msg_id TEXT,
-        payload_hash TEXT NOT NULL,
-        received_at TEXT NOT NULL,
-        UNIQUE(provider_name, external_event_id)
-      );
-    `);
-
-    this.applyAdditiveMigrations();
-  }
-
-  private applyAdditiveMigrations(): void {
-    const applied = new Set(
-      (
-        this.db.prepare('SELECT version FROM schema_migrations').all() as Array<{
-          version: number;
-        }>
-      ).map((r) => r.version)
+    const insertProvider = this.db.prepare(
+      `INSERT INTO provider_configs (id, tenant_id, channel, provider_name, is_active, created_at)
+       VALUES (?, ?, ?, ?, 1, ?)`
     );
-
-    if (!applied.has(1)) {
-      const cols = new Set(
-        (
-          this.db.prepare('PRAGMA table_info(notification_jobs)').all() as Array<{ name: string }>
-        ).map((c) => c.name)
-      );
-      this.db.exec('BEGIN');
-      try {
-        if (!cols.has('next_retry_at')) {
-          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN next_retry_at TEXT;');
-        }
-        if (!cols.has('ack_deadline_at')) {
-          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN ack_deadline_at TEXT;');
-        }
-        if (!cols.has('last_error')) {
-          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN last_error TEXT;');
-        }
-        if (!cols.has('updated_at')) {
-          this.db.exec("ALTER TABLE notification_jobs ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';");
-          this.db.exec("UPDATE notification_jobs SET updated_at = created_at WHERE updated_at = '';");
-        }
-        this.db.exec(
-          'CREATE INDEX IF NOT EXISTS idx_jobs_retry ON notification_jobs(status, next_retry_at);'
-        );
-        this.db.exec(
-          'CREATE INDEX IF NOT EXISTS idx_jobs_ack ON notification_jobs(status, ack_deadline_at);'
-        );
-        this.db
-          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-          .run(1, 'durable_deadlines_and_provider_health', new Date().toISOString());
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
-    }
-
-    if (!applied.has(2)) {
-      this.db.exec('BEGIN');
-      try {
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS api_keys (
-            id TEXT PRIMARY KEY,
-            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-            name TEXT NOT NULL,
-            key_prefix TEXT NOT NULL,
-            key_hash TEXT NOT NULL UNIQUE,
-            role TEXT NOT NULL DEFAULT 'ADMIN',
-            is_active INTEGER NOT NULL DEFAULT 1,
-            last_used_at TEXT,
-            expires_at TEXT,
-            created_at TEXT NOT NULL,
-            revoked_at TEXT
-          );
-          CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id, is_active);
-        `);
-        this.db
-          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-          .run(2, 'api_keys_and_rbac', new Date().toISOString());
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
-    }
-
-    if (!applied.has(3)) {
-      const cols = new Set(
-        (
-          this.db.prepare('PRAGMA table_info(notification_jobs)').all() as Array<{ name: string }>
-        ).map((c) => c.name)
-      );
-      this.db.exec('BEGIN');
-      try {
-        if (!cols.has('lease_owner')) {
-          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN lease_owner TEXT;');
-        }
-        if (!cols.has('lease_expires_at')) {
-          this.db.exec('ALTER TABLE notification_jobs ADD COLUMN lease_expires_at TEXT;');
-        }
-        this.db.exec(
-          'CREATE INDEX IF NOT EXISTS idx_jobs_lease ON notification_jobs(status, lease_expires_at);'
-        );
-        this.db.exec(
-          `CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_unique_step
-           ON delivery_attempts(job_id, step_order, attempt_number);`
-        );
-        this.db
-          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-          .run(3, 'persistent_leases_and_attempt_dedupe', new Date().toISOString());
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
-    }
-
-    if (!applied.has(4)) {
-      const cols = new Set(
-        (
-          this.db.prepare('PRAGMA table_info(provider_configs)').all() as Array<{ name: string }>
-        ).map((c) => c.name)
-      );
-      this.db.exec('BEGIN');
-      try {
-        if (!cols.has('credentials_enc')) {
-          this.db.exec('ALTER TABLE provider_configs ADD COLUMN credentials_enc TEXT;');
-        }
-        if (!cols.has('credentials_updated_at')) {
-          this.db.exec('ALTER TABLE provider_configs ADD COLUMN credentials_updated_at TEXT;');
-        }
-        this.db
-          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-          .run(4, 'encrypted_provider_credentials', new Date().toISOString());
-        this.db.exec('COMMIT');
-      } catch (err) {
-        this.db.exec('ROLLBACK');
-        throw err;
-      }
+    for (const [id, channel, name] of providers) {
+      insertProvider.run(id, tenantId, channel, name, now);
     }
   }
 
@@ -358,7 +88,14 @@ export class PinguDatabase {
           `INSERT INTO tenants (id, name, api_key_hash, webhook_url, webhook_secret, created_at)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
-        .run(DEFAULT_TENANT_ID, 'PINGU Demo Organization', apiKeyHash, null, 'pingu_whsec_demo', now);
+        .run(
+          DEFAULT_TENANT_ID,
+          'PINGU Demo Organization',
+          apiKeyHash,
+          null,
+          `whsec_${crypto.randomBytes(16).toString('hex')}`,
+          now
+        );
     }
 
     const existingKey = this.db
@@ -380,20 +117,7 @@ export class PinguDatabase {
     }
 
     const now = new Date().toISOString();
-
-    const providers: Array<[string, Channel, string]> = [
-      ['prv_meta_wa', 'whatsapp', 'meta_wa'],
-      ['prv_twilio_sms', 'sms', 'twilio'],
-      ['prv_aws_ses', 'email', 'aws_ses'],
-    ];
-
-    const insertProvider = this.db.prepare(
-      `INSERT INTO provider_configs (id, tenant_id, channel, provider_name, is_active, created_at)
-       VALUES (?, ?, ?, ?, 1, ?)`
-    );
-    for (const [id, channel, name] of providers) {
-      insertProvider.run(id, DEFAULT_TENANT_ID, channel, name, now);
-    }
+    this.seedTenantProviders(DEFAULT_TENANT_ID, true);
 
     // Seed 3 realistic fallback policies matching the PINGU Problem Statement
     const policies: Array<{
@@ -575,6 +299,22 @@ export class PinguDatabase {
     }));
   }
 
+  public createProviderConfig(input: {
+    tenant_id: string;
+    channel: Channel;
+    provider_name: string;
+  }): ProviderConfig {
+    const id = `prv_${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO provider_configs (id, tenant_id, channel, provider_name, is_active, created_at)
+         VALUES (?, ?, ?, ?, 1, ?)`
+      )
+      .run(id, input.tenant_id, input.channel, input.provider_name.trim(), now);
+    return this.listProviders(input.tenant_id).find((p) => p.id === id)!;
+  }
+
   public setProviderCredentials(
     tenantId: string,
     providerConfigId: string,
@@ -686,6 +426,36 @@ export class PinguDatabase {
       .all(policyId) as unknown as FallbackPolicyStep[];
   }
 
+  private resolveOwnedStepProviderId(
+    providers: ProviderConfig[],
+    step: { channel: Channel; provider_config_id?: string }
+  ): string {
+    if (step.channel !== 'email' && step.channel !== 'sms' && step.channel !== 'whatsapp') {
+      throw new ValidationError(`Unsupported channel "${String(step.channel)}"`);
+    }
+
+    if (step.provider_config_id) {
+      const owned = providers.find((p) => p.id === step.provider_config_id);
+      if (!owned) {
+        throw new NotFoundError(`Provider config "${step.provider_config_id}" not found`);
+      }
+      if (owned.channel !== step.channel) {
+        throw new ValidationError(
+          `Provider config "${step.provider_config_id}" belongs to channel "${owned.channel}", not "${step.channel}"`
+        );
+      }
+      return owned.id;
+    }
+
+    const matched =
+      providers.find((p) => p.channel === step.channel && p.is_active) ??
+      providers.find((p) => p.channel === step.channel);
+    if (!matched) {
+      throw new ValidationError(`No provider configured for channel ${step.channel}`);
+    }
+    return matched.id;
+  }
+
   public createPolicy(input: {
     tenant_id?: string;
     name: string;
@@ -705,6 +475,9 @@ export class PinguDatabase {
     const policyId = `pol_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const providers = this.listProviders(tenantId);
+    const resolvedProviderIds = input.steps.map((step) =>
+      this.resolveOwnedStepProviderId(providers, step)
+    );
 
     this.db.exec('BEGIN');
     try {
@@ -730,18 +503,12 @@ export class PinguDatabase {
       );
 
       input.steps.forEach((step, idx) => {
-        const providerId =
-          step.provider_config_id ??
-          providers.find((p) => p.channel === step.channel)?.id;
-        if (!providerId) {
-          throw new Error(`No provider configured for channel ${step.channel}`);
-        }
         insertStep.run(
           `stp_${crypto.randomBytes(6).toString('hex')}`,
           policyId,
           idx,
           step.channel,
-          providerId,
+          resolvedProviderIds[idx]!,
           step.max_retries,
           step.base_delay_sec,
           step.max_backoff_sec,
@@ -779,9 +546,30 @@ export class PinguDatabase {
     const existing = this.getPolicy(policyId);
     if (!existing || existing.tenant_id !== tenantId) return null;
     const providers = this.listProviders(tenantId);
+    const resolvedProviderIds =
+      input.steps && input.steps.length > 0
+        ? input.steps.map((step) => this.resolveOwnedStepProviderId(providers, step))
+        : null;
 
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (input.steps && input.steps.length > 0) {
+        const activeJobs = (
+          this.db
+            .prepare(
+              `SELECT COUNT(*) as count FROM notification_jobs
+               WHERE policy_id = ?
+                 AND status IN ('SCHEDULED', 'QUEUED', 'DISPATCHING', 'RETRY_WAIT', 'AWAITING_ACK', 'RECONCILIATION_REQUIRED')`
+            )
+            .get(policyId) as { count: number }
+        ).count;
+        if (activeJobs > 0) {
+          throw new ConflictError(
+            'Cannot modify policy steps while active notifications are in flight'
+          );
+        }
+      }
+
       this.db
         .prepare(
           `UPDATE fallback_policies
@@ -797,7 +585,7 @@ export class PinguDatabase {
           tenantId
         );
 
-      if (input.steps && input.steps.length > 0) {
+      if (input.steps && input.steps.length > 0 && resolvedProviderIds) {
         this.db.prepare('DELETE FROM fallback_policy_steps WHERE policy_id = ?').run(policyId);
         const insertStep = this.db.prepare(
           `INSERT INTO fallback_policy_steps
@@ -805,17 +593,12 @@ export class PinguDatabase {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         input.steps.forEach((step, idx) => {
-          const providerId =
-            step.provider_config_id ?? providers.find((p) => p.channel === step.channel)?.id;
-          if (!providerId) {
-            throw new Error(`No provider configured for channel ${step.channel}`);
-          }
           insertStep.run(
             `stp_${crypto.randomBytes(6).toString('hex')}`,
             policyId,
             idx,
             step.channel,
-            providerId,
+            resolvedProviderIds[idx]!,
             step.max_retries,
             step.base_delay_sec,
             step.max_backoff_sec,
@@ -832,23 +615,36 @@ export class PinguDatabase {
   }
 
   public deletePolicy(policyId: string, tenantId: string): { deleted: boolean; inUse?: boolean } {
-    const existing = this.getPolicy(policyId);
-    if (!existing || existing.tenant_id !== tenantId) return { deleted: false };
-    const refs = (
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.getPolicy(policyId);
+      if (!existing || existing.tenant_id !== tenantId) {
+        this.db.exec('COMMIT');
+        return { deleted: false };
+      }
+      const refs = (
+        this.db
+          .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE policy_id = ?')
+          .get(policyId) as { count: number }
+      ).count;
+      const schedRefs = (
+        this.db
+          .prepare('SELECT COUNT(*) as count FROM recurring_schedules WHERE policy_id = ?')
+          .get(policyId) as { count: number }
+      ).count;
+      if (refs > 0 || schedRefs > 0) {
+        this.db.exec('COMMIT');
+        return { deleted: false, inUse: true };
+      }
       this.db
-        .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE policy_id = ?')
-        .get(policyId) as { count: number }
-    ).count;
-    const schedRefs = (
-      this.db
-        .prepare('SELECT COUNT(*) as count FROM recurring_schedules WHERE policy_id = ?')
-        .get(policyId) as { count: number }
-    ).count;
-    if (refs > 0 || schedRefs > 0) {
-      return { deleted: false, inUse: true };
+        .prepare('DELETE FROM fallback_policies WHERE id = ? AND tenant_id = ?')
+        .run(policyId, tenantId);
+      this.db.exec('COMMIT');
+      return { deleted: true };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-    this.db.prepare('DELETE FROM fallback_policies WHERE id = ? AND tenant_id = ?').run(policyId, tenantId);
-    return { deleted: true };
   }
 
   public listTemplates(tenantId: string = DEFAULT_TENANT_ID): NotificationTemplate[] {
@@ -867,7 +663,7 @@ export class PinguDatabase {
       tenant_id: r.tenant_id,
       slug: r.slug,
       name: r.name,
-      channel_variants: JSON.parse(r.channel_variants_json),
+      channel_variants: safeJsonParse(r.channel_variants_json, {}),
       created_at: r.created_at,
     }));
   }
@@ -891,7 +687,7 @@ export class PinguDatabase {
       tenant_id: r.tenant_id,
       slug: r.slug,
       name: r.name,
-      channel_variants: JSON.parse(r.channel_variants_json),
+      channel_variants: safeJsonParse(r.channel_variants_json, {}),
       created_at: r.created_at,
     };
   }
@@ -914,10 +710,7 @@ export class PinguDatabase {
         .run(id, tenantId, input.slug, input.name, JSON.stringify(input.channel_variants), now);
     } catch (err) {
       if (err instanceof Error && err.message.includes('UNIQUE constraint')) {
-        const conflict = new Error(`Template slug "${input.slug}" already exists`);
-        (conflict as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
-        (conflict as Error & { code: string; statusCode: number }).statusCode = 409;
-        throw conflict;
+        throw new ConflictError(`Template slug "${input.slug}" already exists`);
       }
       throw err;
     }
@@ -951,10 +744,7 @@ export class PinguDatabase {
         );
     } catch (err) {
       if (err instanceof Error && err.message.includes('UNIQUE constraint')) {
-        const conflict = new Error(`Template slug "${input.slug}" already exists`);
-        (conflict as Error & { code: string; statusCode: number }).code = 'STATE_CONFLICT';
-        (conflict as Error & { code: string; statusCode: number }).statusCode = 409;
-        throw conflict;
+        throw new ConflictError(`Template slug "${input.slug}" already exists`);
       }
       throw err;
     }
@@ -962,16 +752,36 @@ export class PinguDatabase {
   }
 
   public deleteTemplate(templateId: string, tenantId: string): { deleted: boolean; inUse?: boolean } {
-    const existing = this.getTemplate(templateId);
-    if (!existing || existing.tenant_id !== tenantId) return { deleted: false };
-    const refs = (
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.getTemplate(templateId);
+      if (!existing || existing.tenant_id !== tenantId) {
+        this.db.exec('COMMIT');
+        return { deleted: false };
+      }
+      const refs = (
+        this.db
+          .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE template_id = ?')
+          .get(templateId) as { count: number }
+      ).count;
+      const schedRefs = (
+        this.db
+          .prepare('SELECT COUNT(*) as count FROM recurring_schedules WHERE template_id = ?')
+          .get(templateId) as { count: number }
+      ).count;
+      if (refs > 0 || schedRefs > 0) {
+        this.db.exec('COMMIT');
+        return { deleted: false, inUse: true };
+      }
       this.db
-        .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE template_id = ?')
-        .get(templateId) as { count: number }
-    ).count;
-    if (refs > 0) return { deleted: false, inUse: true };
-    this.db.prepare('DELETE FROM notification_templates WHERE id = ? AND tenant_id = ?').run(templateId, tenantId);
-    return { deleted: true };
+        .prepare('DELETE FROM notification_templates WHERE id = ? AND tenant_id = ?')
+        .run(templateId, tenantId);
+      this.db.exec('COMMIT');
+      return { deleted: true };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public getJobByIdempotency(tenantId: string, key: string): NotificationJob | undefined {
@@ -1024,7 +834,7 @@ export class PinguDatabase {
     const rows = this.db
       .prepare(
         `SELECT * FROM notification_jobs
-         WHERE tenant_id = ? AND metadata_json LIKE '%"is_simulator":true%'
+         WHERE tenant_id = ? AND is_simulator = 1
          ORDER BY created_at DESC
          LIMIT ?`
       )
@@ -1033,15 +843,16 @@ export class PinguDatabase {
   }
 
   public insertJob(job: NotificationJob): void {
+    const isSimulator = job.metadata['is_simulator'] === true ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO notification_jobs (
           id, tenant_id, idempotency_key, policy_id, template_id, recurring_schedule_id,
-          recipient_json, payload_json, metadata_json, status, current_step_index,
+          recipient_json, payload_json, metadata_json, is_simulator, status, current_step_index,
           current_retry, delivered_channel, failure_reason, last_error,
           scheduled_at, next_retry_at, ack_deadline_at, lease_owner, lease_expires_at,
           expires_at, completed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         job.id,
@@ -1053,6 +864,7 @@ export class PinguDatabase {
         JSON.stringify(job.recipient),
         JSON.stringify(job.payload),
         JSON.stringify(job.metadata),
+        isSimulator,
         job.status,
         job.current_step_index,
         job.current_retry,
@@ -1113,12 +925,12 @@ export class PinguDatabase {
       const candidates = this.db
         .prepare(
           `SELECT id FROM notification_jobs
-           WHERE (status = 'SCHEDULED' AND scheduled_at <= ?)
+           WHERE (status = 'SCHEDULED' AND (scheduled_at <= ? OR (expires_at IS NOT NULL AND expires_at <= ?)))
               OR (status = 'RETRY_WAIT' AND next_retry_at IS NOT NULL AND next_retry_at <= ?)
            ORDER BY COALESCE(next_retry_at, scheduled_at) ASC
            LIMIT ?`
         )
-        .all(nowIso, nowIso, limit) as Array<{ id: string }>;
+        .all(nowIso, nowIso, nowIso, limit) as Array<{ id: string }>;
 
       if (candidates.length === 0) {
         this.db.exec('COMMIT');
@@ -1297,7 +1109,7 @@ export class PinguDatabase {
       circuit_state: row.circuit_state,
       simulation_mode: row.simulation_mode,
       consecutive_failures: row.consecutive_failures,
-      outcomes: JSON.parse(row.outcomes_json) as boolean[],
+      outcomes: safeJsonParse<boolean[]>(row.outcomes_json, []),
       opened_at: row.opened_at,
       last_success_at: row.last_success_at,
       last_error_at: row.last_error_at,
@@ -1468,7 +1280,7 @@ export class PinguDatabase {
       attempt_id: r.attempt_id,
       event_type: r.event_type,
       channel: r.channel,
-      details: JSON.parse(r.details_json),
+      details: safeJsonParse<Record<string, unknown>>(r.details_json, {}),
       occurred_at: r.occurred_at,
     }));
   }
@@ -1526,7 +1338,7 @@ export class PinguDatabase {
       attempt_id: r.attempt_id,
       event_type: r.event_type,
       channel: r.channel,
-      details: JSON.parse(r.details_json),
+      details: safeJsonParse<Record<string, unknown>>(r.details_json, {}),
       occurred_at: r.occurred_at,
     }));
   }
@@ -1568,15 +1380,6 @@ export class PinguDatabase {
     return row ? this.mapSchedule(row) : undefined;
   }
 
-  public findDueRecurringSchedules(nowIso: string): RecurringSchedule[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM recurring_schedules WHERE status = 'ACTIVE' AND next_run_at <= ? ORDER BY next_run_at ASC`
-      )
-      .all(nowIso) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSchedule(r));
-  }
-
   public updateRecurringSchedule(
     scheduleId: string,
     patch: Partial<Pick<RecurringSchedule, 'status' | 'next_run_at'>>
@@ -1596,7 +1399,7 @@ export class PinguDatabase {
     this.db.prepare(`UPDATE recurring_schedules SET ${fields.join(', ')} WHERE id = ?`).run(...values);
   }
 
-  public getAnalyticsSummary(tenantId: string = DEFAULT_TENANT_ID) {
+  public getAnalyticsSummary(tenantId: string = DEFAULT_TENANT_ID): AnalyticsSummary {
     const statusRows = this.db
       .prepare('SELECT status, COUNT(*) as count FROM notification_jobs WHERE tenant_id = ? GROUP BY status')
       .all(tenantId) as Array<{ status: JobStatus; count: number }>;
@@ -1630,8 +1433,12 @@ export class PinguDatabase {
       this.db
         .prepare(
           `SELECT COUNT(*) as count
-           FROM notification_jobs
-           WHERE tenant_id = ? AND status = 'DELIVERED' AND current_step_index > 0`
+           FROM notification_jobs j
+           WHERE j.tenant_id = ? AND j.status = 'DELIVERED'
+             AND EXISTS (
+               SELECT 1 FROM delivery_attempts a
+               WHERE a.job_id = j.id AND a.status IN ('FAILED', 'TIMED_OUT')
+             )`
         )
         .get(tenantId) as { count: number }
     ).count;
@@ -1640,14 +1447,14 @@ export class PinguDatabase {
     const failedCount = (byStatus['FAILED'] ?? 0) + (byStatus['EXPIRED'] ?? 0);
     const terminalCount = deliveredCount + failedCount;
 
-    const deliveryRate = terminalCount > 0 ? Number(((deliveredCount / terminalCount) * 100).toFixed(2)) : 100;
+    const deliveryRate = terminalCount > 0 ? Number(((deliveredCount / terminalCount) * 100).toFixed(2)) : 0;
     const fallbackRecoveryRate =
       deliveredCount > 0 ? Number(((fallbackRescued / deliveredCount) * 100).toFixed(2)) : 0;
 
     const avgLatencyRow = this.db
       .prepare(
         `SELECT AVG(a.latency_ms) as avg_ms, COUNT(*) as total_attempts,
-                SUM(CASE WHEN a.attempt_number > 1 OR a.status = 'RETRY_SCHEDULED' THEN 1 ELSE 0 END) as retry_attempts
+                SUM(CASE WHEN a.attempt_number > 1 THEN 1 ELSE 0 END) as retry_attempts
          FROM delivery_attempts a
          JOIN notification_jobs j ON j.id = a.job_id
          WHERE j.tenant_id = ?`
@@ -1690,15 +1497,19 @@ export class PinguDatabase {
 
     const dailyRows = this.db
       .prepare(
-        `SELECT substr(created_at, 1, 10) as day,
-                COUNT(*) as total,
-                SUM(CASE WHEN status = 'DELIVERED' THEN 1 ELSE 0 END) as delivered,
-                SUM(CASE WHEN status IN ('FAILED', 'EXPIRED') THEN 1 ELSE 0 END) as failed
-         FROM notification_jobs
-         WHERE tenant_id = ?
-         GROUP BY day
-         ORDER BY day ASC
-         LIMIT 14`
+        `SELECT day, total, delivered, failed
+         FROM (
+           SELECT substr(created_at, 1, 10) as day,
+                  COUNT(*) as total,
+                  SUM(CASE WHEN status = 'DELIVERED' THEN 1 ELSE 0 END) as delivered,
+                  SUM(CASE WHEN status IN ('FAILED', 'EXPIRED') THEN 1 ELSE 0 END) as failed
+           FROM notification_jobs
+           WHERE tenant_id = ?
+           GROUP BY day
+           ORDER BY day DESC
+           LIMIT 14
+         )
+         ORDER BY day ASC`
       )
       .all(tenantId) as Array<{ day: string; total: number; delivered: number; failed: number }>;
 
@@ -1730,21 +1541,30 @@ export class PinguDatabase {
     const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
     const now = new Date().toISOString();
 
-    this.db
-      .prepare(
-        `INSERT INTO tenants (id, name, api_key_hash, webhook_url, webhook_secret, created_at)
-         VALUES (?, ?, ?, NULL, ?, ?)`
-      )
-      .run(tenantId, input.name, hash, `whsec_${crypto.randomBytes(12).toString('hex')}`, now);
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO tenants (id, name, api_key_hash, webhook_url, webhook_secret, created_at)
+           VALUES (?, ?, ?, NULL, ?, ?)`
+        )
+        .run(tenantId, input.name, hash, `whsec_${crypto.randomBytes(16).toString('hex')}`, now);
 
-    const created = this.createApiKey({
-      tenant_id: tenantId,
-      name: `${input.name} Primary Key`,
-      role: input.role ?? 'ADMIN',
-      rawKeyOverride: rawKey,
-    });
+      this.seedTenantProviders(tenantId, false);
 
-    return { tenant_id: tenantId, api_key: created.api_key, record: created.record };
+      const created = this.createApiKey({
+        tenant_id: tenantId,
+        name: `${input.name} Primary Key`,
+        role: input.role ?? 'ADMIN',
+        rawKeyOverride: rawKey,
+      });
+
+      this.db.exec('COMMIT');
+      return { tenant_id: tenantId, api_key: created.api_key, record: created.record };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public updateTenantWebhook(tenantId: string, webhookUrl: string | null): void {
@@ -1755,7 +1575,7 @@ export class PinguDatabase {
     const hash = crypto.createHash('sha256').update(rawKey).digest('hex');
     const row = this.db
       .prepare(
-        `SELECT id, tenant_id, role, is_active, expires_at
+        `SELECT id, tenant_id, role, is_active, expires_at, last_used_at
          FROM api_keys
          WHERE key_hash = ?`
       )
@@ -1766,6 +1586,7 @@ export class PinguDatabase {
           role: ApiKeyRole;
           is_active: number;
           expires_at: string | null;
+          last_used_at: string | null;
         }
       | undefined;
 
@@ -1777,13 +1598,20 @@ export class PinguDatabase {
     ) {
       return null;
     }
-    if (row.expires_at && Date.now() >= new Date(row.expires_at).getTime()) {
-      return null;
+    const nowMs = Date.now();
+    if (row.expires_at) {
+      const expMs = new Date(row.expires_at).getTime();
+      if (Number.isNaN(expMs) || nowMs >= expMs) {
+        return null;
+      }
     }
 
-    this.db
-      .prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?')
-      .run(new Date().toISOString(), row.id);
+    const lastUsedMs = row.last_used_at ? new Date(row.last_used_at).getTime() : 0;
+    if (!row.last_used_at || Number.isNaN(lastUsedMs) || nowMs - lastUsedMs >= 60_000) {
+      this.db
+        .prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?')
+        .run(new Date(nowMs).toISOString(), row.id);
+    }
 
     return { tenantId: row.tenant_id, apiKeyId: row.id, role: row.role };
   }
@@ -1818,6 +1646,18 @@ export class PinguDatabase {
     expires_at?: string | null;
     rawKeyOverride?: string;
   }): { api_key: string; record: ApiKeyRecord } {
+    let normalizedExpiresAt: string | null = null;
+    if (input.expires_at !== undefined && input.expires_at !== null) {
+      if (typeof input.expires_at !== 'string' || !input.expires_at.trim()) {
+        throw new ValidationError('expires_at must be a valid ISO-8601 timestamp');
+      }
+      const parsedMs = new Date(input.expires_at).getTime();
+      if (Number.isNaN(parsedMs)) {
+        throw new ValidationError('expires_at must be a valid ISO-8601 timestamp');
+      }
+      normalizedExpiresAt = new Date(parsedMs).toISOString();
+    }
+
     const id = `key_${crypto.randomBytes(6).toString('hex')}`;
     const rawKey = input.rawKeyOverride ?? `pingu_${crypto.randomBytes(18).toString('hex')}`;
     const prefix = rawKey.slice(0, 10);
@@ -1829,7 +1669,7 @@ export class PinguDatabase {
         `INSERT INTO api_keys (id, tenant_id, name, key_prefix, key_hash, role, is_active, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
       )
-      .run(id, input.tenant_id, input.name, prefix, hash, input.role, input.expires_at ?? null, now);
+      .run(id, input.tenant_id, input.name, prefix, hash, input.role, normalizedExpiresAt, now);
 
     const record = this.listApiKeys(input.tenant_id).find((k) => k.id === id)!;
     return { api_key: rawKey, record };
@@ -1869,9 +1709,9 @@ export class PinguDatabase {
       policy_id: r['policy_id'] as string,
       template_id: (r['template_id'] as string | null) ?? null,
       recurring_schedule_id: (r['recurring_schedule_id'] as string | null) ?? null,
-      recipient: JSON.parse(r['recipient_json'] as string) as RecipientInfo,
-      payload: JSON.parse(r['payload_json'] as string) as NotificationPayload,
-      metadata: JSON.parse((r['metadata_json'] as string) || '{}') as Record<string, unknown>,
+      recipient: safeJsonParse<RecipientInfo>(r['recipient_json'] as string, {}),
+      payload: safeJsonParse<NotificationPayload>(r['payload_json'] as string, {}),
+      metadata: safeJsonParse<Record<string, unknown>>(r['metadata_json'] as string, {}),
       status: r['status'] as JobStatus,
       current_step_index: r['current_step_index'] as number,
       current_retry: r['current_retry'] as number,
@@ -1899,8 +1739,8 @@ export class PinguDatabase {
       timezone: r['timezone'] as string,
       policy_id: r['policy_id'] as string,
       template_id: (r['template_id'] as string | null) ?? null,
-      recipient: JSON.parse(r['recipient_json'] as string) as RecipientInfo,
-      payload: JSON.parse(r['payload_json'] as string) as NotificationPayload,
+      recipient: safeJsonParse<RecipientInfo>(r['recipient_json'] as string, {}),
+      payload: safeJsonParse<NotificationPayload>(r['payload_json'] as string, {}),
       next_run_at: r['next_run_at'] as string,
       status: r['status'] as 'ACTIVE' | 'PAUSED' | 'COMPLETED',
       created_at: r['created_at'] as string,

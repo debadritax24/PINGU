@@ -46,17 +46,26 @@ export function LogsPage({
         }}
       >
         <input
+          aria-label="Search job ID or details"
           placeholder="Search job ID or details..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <select value={channelFilter} onChange={(e) => setChannelFilter(e.target.value)}>
+        <select
+          aria-label="Filter logs by channel"
+          value={channelFilter}
+          onChange={(e) => setChannelFilter(e.target.value)}
+        >
           <option value="">All Channels</option>
           <option value="whatsapp">WhatsApp</option>
           <option value="sms">SMS</option>
           <option value="email">Email</option>
         </select>
-        <select value={eventFilter} onChange={(e) => setEventFilter(e.target.value)}>
+        <select
+          aria-label="Filter logs by event type"
+          value={eventFilter}
+          onChange={(e) => setEventFilter(e.target.value)}
+        >
           <option value="">All Event Types</option>
           {eventTypes.map((ev) => (
             <option key={ev} value={ev}>
@@ -82,9 +91,17 @@ export function LogsPage({
             </thead>
             <tbody>
               {filtered.map((lg) => (
-                <tr key={lg.id} className="clickable" onClick={() => onSelectJob(lg.job_id)}>
+                <tr key={lg.id} className="clickable">
                   <td>{new Date(lg.occurred_at).toLocaleString()}</td>
-                  <td className="mono">{lg.job_id}</td>
+                  <td className="mono">
+                    <button
+                      type="button"
+                      className="table-link-btn mono"
+                      onClick={() => onSelectJob(lg.job_id)}
+                    >
+                      {lg.job_id}
+                    </button>
+                  </td>
                   <td>
                     <StatusBadge status={lg.event_type} />
                   </td>

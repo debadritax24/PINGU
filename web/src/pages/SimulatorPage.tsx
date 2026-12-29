@@ -88,6 +88,7 @@ export function SimulatorPage({
   const [phone, setPhone] = useState('+15550001001');
   const [customMsg, setCustomMsg] = useState('');
   const [activeJob, setActiveJob] = useState<NotificationJob | null>(null);
+  const [recoveryJob, setRecoveryJob] = useState<NotificationJob | null>(null);
   const [running, setRunning] = useState(false);
 
   const hasRealProvider = providers.some((p) => p.provider_mode === 'REAL');
@@ -99,34 +100,51 @@ export function SimulatorPage({
   }, [policies, policyId]);
 
   useEffect(() => {
-    if (!activeJob) return;
-    if (
-      activeJob.status === 'DELIVERED' ||
-      activeJob.status === 'FAILED' ||
-      activeJob.status === 'EXPIRED' ||
-      activeJob.status === 'CANCELED'
-    ) {
+    const isTerminal = (status?: string) =>
+      status === 'DELIVERED' ||
+      status === 'FAILED' ||
+      status === 'EXPIRED' ||
+      status === 'CANCELED' ||
+      status === 'RECONCILIATION_REQUIRED';
+
+    const activePending = activeJob && !isTerminal(activeJob.status);
+    const recoveryPending = recoveryJob && !isTerminal(recoveryJob.status);
+    if (!activePending && !recoveryPending) {
       return;
     }
+
     const timer = setInterval(() => {
-      void pinguApi
-        .getJob(activeJob.id)
-        .then((fresh) => {
-          setActiveJob(fresh);
-          if (
-            fresh.status === 'DELIVERED' ||
-            fresh.status === 'FAILED' ||
-            fresh.status === 'EXPIRED' ||
-            fresh.status === 'CANCELED' ||
-            fresh.status === 'RECONCILIATION_REQUIRED'
-          ) {
-            void onRefresh();
-          }
-        })
-        .catch(() => {});
+      const tasks: Promise<void>[] = [];
+      if (activePending && activeJob) {
+        tasks.push(
+          pinguApi
+            .getJob(activeJob.id)
+            .then((fresh) => {
+              setActiveJob(fresh);
+              if (isTerminal(fresh.status)) {
+                void onRefresh();
+              }
+            })
+            .catch(() => {})
+        );
+      }
+      if (recoveryPending && recoveryJob) {
+        tasks.push(
+          pinguApi
+            .getJob(recoveryJob.id)
+            .then((fresh) => {
+              setRecoveryJob(fresh);
+              if (isTerminal(fresh.status)) {
+                void onRefresh();
+              }
+            })
+            .catch(() => {})
+        );
+      }
+      void Promise.all(tasks);
     }, 350);
     return () => clearInterval(timer);
-  }, [activeJob?.id, activeJob?.status, onRefresh]);
+  }, [activeJob?.id, activeJob?.status, recoveryJob?.id, recoveryJob?.status, onRefresh]);
 
   const handleRun = async () => {
     setRunning(true);
@@ -139,6 +157,12 @@ export function SimulatorPage({
       });
       const detail = await pinguApi.getJob(res.notification_id);
       setActiveJob(detail);
+      if (res.recovery_job_id) {
+        const recDetail = await pinguApi.getJob(res.recovery_job_id);
+        setRecoveryJob(recDetail);
+      } else {
+        setRecoveryJob(null);
+      }
       notify('info', `Simulator started scenario ${scenarioId} (${res.notification_id})`);
       await onRefresh();
     } catch (err) {
@@ -152,6 +176,7 @@ export function SimulatorPage({
     try {
       await pinguApi.resetSimulator();
       setActiveJob(null);
+      setRecoveryJob(null);
       notify('success', 'Reset all MOCK provider circuit breakers to NORMAL / CLOSED.');
       await onRefresh();
     } catch (err) {
@@ -186,7 +211,11 @@ export function SimulatorPage({
           <button className="btn btn-sm btn-ghost" onClick={() => void handleReset()}>
             Reset Providers
           </button>
-          <button className="btn btn-sm" disabled={running} onClick={() => void handleRun()}>
+          <button
+            className="btn btn-sm"
+            disabled={running || hasRealProvider}
+            onClick={() => void handleRun()}
+          >
             {running ? 'Running...' : 'Run Scenario'}
           </button>
         </div>
@@ -221,8 +250,8 @@ export function SimulatorPage({
           </div>
 
           <div className="form-group">
-            <label>Fallback Policy</label>
-            <select value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
+            <label htmlFor="sim-policy">Fallback Policy</label>
+            <select id="sim-policy" value={policyId} onChange={(e) => setPolicyId(e.target.value)}>
               {policies.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -233,25 +262,31 @@ export function SimulatorPage({
 
           <div className="row-2">
             <div className="form-group">
-              <label>Base Email</label>
-              <input value={email} onChange={(e) => setEmail(e.target.value)} />
+              <label htmlFor="sim-email">Base Email</label>
+              <input id="sim-email" value={email} onChange={(e) => setEmail(e.target.value)} />
             </div>
             <div className="form-group">
-              <label>Base Phone</label>
-              <input value={phone} onChange={(e) => setPhone(e.target.value)} />
+              <label htmlFor="sim-phone">Base Phone</label>
+              <input id="sim-phone" value={phone} onChange={(e) => setPhone(e.target.value)} />
             </div>
           </div>
 
           <div className="form-group">
-            <label>Custom Message (optional)</label>
+            <label htmlFor="sim-custom-msg">Custom Message (optional)</label>
             <input
+              id="sim-custom-msg"
               placeholder="Override template message..."
               value={customMsg}
               onChange={(e) => setCustomMsg(e.target.value)}
             />
           </div>
 
-          <button className="btn" style={{ width: '100%' }} disabled={running} onClick={() => void handleRun()}>
+          <button
+            className="btn"
+            style={{ width: '100%' }}
+            disabled={running || hasRealProvider}
+            onClick={() => void handleRun()}
+          >
             {running ? 'Running...' : 'Execute Scenario'}
           </button>
         </section>
@@ -341,6 +376,28 @@ export function SimulatorPage({
                     </div>
                   ))}
                 </div>
+
+                {recoveryJob && (
+                  <div className="timeline-item" style={{ borderColor: 'var(--accent)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong>
+                        Circuit Recovery Probe:{' '}
+                        <button
+                          type="button"
+                          className="table-link-btn mono"
+                          onClick={() => onSelectJob(recoveryJob.id)}
+                        >
+                          {recoveryJob.id}
+                        </button>
+                      </strong>
+                      <StatusBadge status={recoveryJob.status} />
+                    </div>
+                    <div className="kpi-sub">
+                      Delivered via:{' '}
+                      {recoveryJob.delivered_channel ? recoveryJob.delivered_channel.toUpperCase() : 'pending'}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -365,16 +422,20 @@ export function SimulatorPage({
                   </thead>
                   <tbody>
                     {simulatorRuns.slice(0, 10).map((run) => (
-                      <tr
-                        key={run.id}
-                        className="clickable"
-                        onClick={() => onSelectJob(run.id)}
-                      >
+                      <tr key={run.id} className="clickable">
                         <td>
                           <span className="badge badge-blue">SIM</span>{' '}
                           {String(run.metadata['scenario_id'] ?? 'SIM')}
                         </td>
-                        <td className="mono">{run.id}</td>
+                        <td className="mono">
+                          <button
+                            type="button"
+                            className="table-link-btn mono"
+                            onClick={() => onSelectJob(run.id)}
+                          >
+                            {run.id}
+                          </button>
+                        </td>
                         <td>
                           <StatusBadge status={run.status} />
                         </td>

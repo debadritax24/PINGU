@@ -104,14 +104,21 @@ export function SettingsPage({
 
           <div className="row-2">
             <div className="form-group">
-              <label>Theme</label>
-              <button className="btn btn-ghost" style={{ width: '100%' }} onClick={onToggleTheme}>
+              <label htmlFor="settings-theme">Theme</label>
+              <button
+                id="settings-theme"
+                type="button"
+                className="btn btn-ghost"
+                style={{ width: '100%' }}
+                onClick={onToggleTheme}
+              >
                 Switch to {theme === 'dark' ? 'Light' : 'Dark'} Theme
               </button>
             </div>
             <div className="form-group">
-              <label>Default Timezone</label>
+              <label htmlFor="settings-tz">Default Timezone</label>
               <input
+                id="settings-tz"
                 value={defaultTimezone}
                 onChange={(e) => onChangeTimezone(e.target.value)}
                 placeholder="UTC or Asia/Kolkata"
@@ -121,8 +128,9 @@ export function SettingsPage({
 
           <form onSubmit={handleSaveWebhook}>
             <div className="form-group">
-              <label>Outbound Status Webhook URL</label>
+              <label htmlFor="settings-webhook-url">Outbound Status Webhook URL</label>
               <input
+                id="settings-webhook-url"
                 placeholder="https://your-app.example/webhooks/pingu"
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
@@ -140,8 +148,9 @@ export function SettingsPage({
           </div>
           <form onSubmit={handleSaveClientKey}>
             <div className="form-group">
-              <label>Active Bearer Token (stored in localStorage)</label>
+              <label htmlFor="settings-client-key">Active Bearer Token (stored in localStorage)</label>
               <input
+                id="settings-client-key"
                 type="password"
                 value={activeClientKey}
                 onChange={(e) => setActiveClientKey(e.target.value)}
@@ -187,8 +196,9 @@ export function SettingsPage({
         <form onSubmit={handleCreateKey} style={{ marginBottom: 16 }}>
           <div className="row-2">
             <div className="form-group">
-              <label>Key Name</label>
+              <label htmlFor="settings-new-key-name">Key Name</label>
               <input
+                id="settings-new-key-name"
                 placeholder="e.g. Billing Service"
                 value={newKeyName}
                 onChange={(e) => setNewKeyName(e.target.value)}
@@ -196,8 +206,9 @@ export function SettingsPage({
               />
             </div>
             <div className="form-group">
-              <label>Role</label>
+              <label htmlFor="settings-new-key-role">Role</label>
               <select
+                id="settings-new-key-role"
                 value={newKeyRole}
                 onChange={(e) => setNewKeyRole(e.target.value as ApiKeyRole)}
               >

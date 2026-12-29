@@ -1,4 +1,10 @@
 import crypto from 'node:crypto';
+import {
+  BaseDelegatingProviderAdapter,
+  classifyTransportException,
+  parseJsonResponseBody,
+  type FetchLike,
+} from './adapterUtils.ts';
 import type {
   AdapterSendOutcome,
   ChannelAdapter,
@@ -6,44 +12,19 @@ import type {
   RenderedChannelMessage,
 } from './channelAdapters.ts';
 import { getProviderTimeoutMs, getResendConfig } from './providerConfig.ts';
-import type {
-  NotificationPayload,
-  NotificationTemplate,
-  ProviderMode,
-  RecipientInfo,
-  SimulationMode,
-} from '../types.ts';
+import type { ProviderMode, SimulationMode } from '../types.ts';
 
-export type FetchLike = typeof globalThis.fetch;
+export type { FetchLike };
 
-export class ResendEmailAdapter implements ChannelAdapter {
+export class ResendEmailAdapter extends BaseDelegatingProviderAdapter {
   public readonly channel = 'email' as const;
-  private readonly mockAdapter: ChannelAdapter;
-  private readonly fetchFn: FetchLike;
 
   constructor(mockAdapter: ChannelAdapter, fetchFn: FetchLike = globalThis.fetch) {
-    this.mockAdapter = mockAdapter;
-    this.fetchFn = fetchFn;
+    super(mockAdapter, fetchFn);
   }
 
   public getMode(): ProviderMode {
     return getResendConfig().mode;
-  }
-
-  public getContact(recipient: RecipientInfo): string | undefined {
-    return this.mockAdapter.getContact(recipient);
-  }
-
-  public validateContact(contact: string): { valid: boolean; reason?: string } {
-    return this.mockAdapter.validateContact(contact);
-  }
-
-  public renderPayload(
-    recipient: RecipientInfo,
-    payload: NotificationPayload,
-    template?: NotificationTemplate
-  ): RenderedChannelMessage {
-    return this.mockAdapter.renderPayload(recipient, payload, template);
   }
 
   public async send(
@@ -109,13 +90,7 @@ export class ResendEmailAdapter implements ChannelAdapter {
       });
 
       const latencyMs = Date.now() - start;
-      const bodyText = await res.text();
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
-      } catch {
-        parsed = { message: bodyText };
-      }
+      const parsed = await parseJsonResponseBody(res);
 
       if (res.ok && typeof parsed['id'] === 'string') {
         return {
@@ -127,27 +102,7 @@ export class ResendEmailAdapter implements ChannelAdapter {
 
       return this.classifyHttpError(res.status, parsed, latencyMs);
     } catch (err) {
-      const latencyMs = Date.now() - start;
-      const name = err instanceof Error ? err.name : '';
-      const msg = err instanceof Error ? err.message : String(err);
-
-      if (name === 'TimeoutError' || name === 'AbortError' || msg.toLowerCase().includes('timeout')) {
-        return {
-          outcome: 'ERROR',
-          errorClass: 'UNKNOWN',
-          errorCode: 'RESEND_TIMEOUT_UNCERTAIN',
-          errorMessage: `Resend request timed out; delivery outcome uncertain: ${msg}`,
-          latencyMs,
-        };
-      }
-
-      return {
-        outcome: 'ERROR',
-        errorClass: 'TRANSIENT',
-        errorCode: 'RESEND_NETWORK_ERROR',
-        errorMessage: `Resend network error: ${msg}`,
-        latencyMs,
-      };
+      return classifyTransportException(err, 'Resend', 'RESEND', Date.now() - start);
     }
   }
 
@@ -181,10 +136,13 @@ export class ResendEmailAdapter implements ChannelAdapter {
 
     if (status === 400 || status === 422) {
       const lower = errMsg.toLowerCase();
+      const lowerName = errName.toLowerCase();
       const isRecipient =
+        lowerName.includes('invalid_to_address') ||
         lower.includes('recipient') ||
-        lower.includes('to') ||
-        lower.includes('email') ||
+        lower.includes('to_address') ||
+        /\bto\b\s+(address|field|email|parameter)/.test(lower) ||
+        lower.includes('email address') ||
         lower.includes('suppression') ||
         lower.includes('bounce');
       return {
@@ -243,7 +201,7 @@ export class ResendEmailAdapter implements ChannelAdapter {
         throw new Error('Resend webhook missing data.email_id');
       }
 
-      if (eventType === 'email.delivered') {
+      if (eventType === 'email.delivered' || eventType === 'email.opened' || eventType === 'email.clicked') {
         return { providerMsgId: emailId, status: 'delivered' };
       }
       if (eventType === 'email.bounced' || eventType === 'email.complained') {
@@ -264,15 +222,20 @@ export class ResendEmailAdapter implements ChannelAdapter {
           errorMessage: 'Resend reported email.failed',
         };
       }
-      // email.sent / email.delivery_delayed -> not terminal delivered yet; treat as non-terminal or failed?
-      // Map email.delivery_delayed as transient failure only if needed; default throw/ignore?
-      // Better: return failed transient for delivery_delayed? Actually Resend retries delivery_delayed internally.
+      if (
+        eventType === 'email.sent' ||
+        eventType === 'email.delivery_delayed' ||
+        eventType === 'email.queued' ||
+        eventType === 'email.scheduled'
+      ) {
+        return {
+          providerMsgId: emailId,
+          status: 'pending',
+        };
+      }
       return {
         providerMsgId: emailId,
-        status: eventType === 'email.opened' || eventType === 'email.clicked' ? 'delivered' : 'failed',
-        errorClass: 'TRANSIENT',
-        errorCode: eventType.toUpperCase(),
-        errorMessage: `Resend event ${eventType}`,
+        status: 'pending',
       };
     }
 
@@ -305,10 +268,15 @@ export function verifyResendSvixSignature(
   const signedContent = `${svixId}.${svixTs}.${rawBody}`;
   const expectedBase64 = crypto.createHmac('sha256', keyBytes).update(signedContent).digest('base64');
 
-  const candidates = svixSig.split(' ').map((part) => {
-    const idx = part.indexOf(',');
-    return idx >= 0 ? part.slice(idx + 1) : part;
-  });
+  const candidates = svixSig
+    .split(/\s+/)
+    .filter((part) => part.startsWith('v1,'))
+    .map((part) => part.slice(3))
+    .filter(Boolean);
+
+  if (candidates.length === 0) {
+    return { ok: false, reason: 'Missing v1 Svix signature entry' };
+  }
 
   const expectedBuf = Buffer.from(expectedBase64, 'utf8');
   for (const cand of candidates) {

@@ -238,8 +238,8 @@ export function DashboardOverview({
             <div className="kpi-sub">Retries: {analytics?.retry_attempts ?? 0}</div>
           </div>
           <CircularProgressRing
-            percent={Math.min(100, (analytics?.retry_attempts ?? 0) * 10)}
-            label={`${analytics?.retry_attempts ?? 0}r`}
+            percent={Math.min(100, Math.round(((analytics?.avg_delivery_ms ?? 0) / 1000) * 100))}
+            label={`${analytics?.avg_delivery_ms ?? 0}ms`}
             color="var(--yellow)"
           />
         </div>
@@ -271,8 +271,9 @@ export function DashboardOverview({
           </div>
           <form onSubmit={handleQuickSend}>
             <div className="form-group">
-              <label>Message</label>
+              <label htmlFor="quick-msg">Message</label>
               <textarea
+                id="quick-msg"
                 rows={4}
                 placeholder="Write a notification to send immediately..."
                 value={quickMsg}
@@ -282,18 +283,30 @@ export function DashboardOverview({
             </div>
             <div className="row-2">
               <div className="form-group">
-                <label>Email</label>
-                <input value={quickRecipient} onChange={(e) => setQuickRecipient(e.target.value)} />
+                <label htmlFor="quick-email">Email</label>
+                <input
+                  id="quick-email"
+                  value={quickRecipient}
+                  onChange={(e) => setQuickRecipient(e.target.value)}
+                />
               </div>
               <div className="form-group">
-                <label>Phone (SMS / WA)</label>
-                <input value={quickPhone} onChange={(e) => setQuickPhone(e.target.value)} />
+                <label htmlFor="quick-phone">Phone (SMS / WA)</label>
+                <input
+                  id="quick-phone"
+                  value={quickPhone}
+                  onChange={(e) => setQuickPhone(e.target.value)}
+                />
               </div>
             </div>
             <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
               <div style={{ flex: 1 }}>
-                <label>Fallback Policy</label>
-                <select value={quickPolicyId} onChange={(e) => setQuickPolicyId(e.target.value)}>
+                <label htmlFor="quick-policy">Fallback Policy</label>
+                <select
+                  id="quick-policy"
+                  value={quickPolicyId}
+                  onChange={(e) => setQuickPolicyId(e.target.value)}
+                >
                   {policies.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
@@ -338,15 +351,15 @@ export function DashboardOverview({
               </div>
               <div className="timeline-list">
                 {recentFallbacks.map((ev) => (
-                  <div
+                  <button
                     key={ev.id}
-                    className="kpi-sub mono"
-                    style={{ cursor: 'pointer' }}
+                    type="button"
+                    className="table-link-btn kpi-sub mono"
                     onClick={() => onSelectJob(ev.job_id)}
                   >
                     {ev.job_id}: {String(ev.details['from_channel'] ?? '').toUpperCase()} →{' '}
                     {String(ev.details['to_channel'] ?? '').toUpperCase()}
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -366,11 +379,11 @@ export function DashboardOverview({
           ) : (
             <div className="timeline-list">
               {jobs.slice(0, 6).map((j) => (
-                <div
+                <button
                   key={j.id}
-                  className="timeline-item"
+                  type="button"
+                  className="timeline-item row-action-btn"
                   style={{
-                    cursor: 'pointer',
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
@@ -387,7 +400,7 @@ export function DashboardOverview({
                     </div>
                   </div>
                   <StatusBadge status={j.status} />
-                </div>
+                </button>
               ))}
             </div>
           )}

@@ -228,3 +228,27 @@ export interface ProviderHealthStatus {
   last_success_at: string | null;
   last_error_at: string | null;
 }
+
+export interface AnalyticsSummary {
+  total_jobs: number;
+  by_status: Record<string, number>;
+  delivered_count: number;
+  failed_count: number;
+  fallback_rescued_count: number;
+  delivery_success_rate_pct: number;
+  fallback_recovery_rate_pct: number;
+  avg_delivery_ms: number;
+  total_attempts: number;
+  retry_attempts: number;
+  delivered_by_channel: Record<Channel, number>;
+  channel_stats: Record<Channel, { total: number; delivered: number; failed: number }>;
+  failure_reasons: Array<{ reason: string; count: number }>;
+  daily_volume: Array<{ day: string; total: number; delivered: number; failed: number }>;
+}
+
+export interface TenantInfo {
+  id: string;
+  name: string;
+  webhook_url: string | null;
+  created_at: string;
+}
