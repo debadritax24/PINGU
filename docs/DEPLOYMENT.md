@@ -9,9 +9,12 @@ This guide covers deploying PINGU as a single-node persistent service (Fastify +
 Copy [.env.example](../.env.example) to `.env` and configure production values:
 
 - `NODE_ENV=production` (automatically disables `pingu_dev_key` unless `PINGU_ALLOW_DEV_KEY=true`).
-- `PORT=3000`, `HOST=0.0.0.0`
+- `PINGU_ENCRYPTION_KEY` (required in production, `>= 16` chars — used to encrypt per-tenant provider credentials via AES-256-GCM; server refuses to boot in production if unset).
+- `PORT=3000`, `HOST=0.0.0.0`, `PINGU_TRUST_PROXY=true` (when behind Caddy/Nginx/ALB), `PINGU_LOG_LEVEL=info`
 - `PINGU_DB_PATH=/app/data/pingu.db` (must point to a **persistent disk/volume**—never an ephemeral container filesystem).
 - `PINGU_PUBLIC_URL=https://notifications.yourdomain.com` (used for Twilio `StatusCallback` URLs).
+- `PINGU_METRICS_TOKEN` (optional Bearer token protecting `GET /metrics`).
+- `PINGU_BOOTSTRAP_TOKEN` (optional `>= 16` char token enabling `POST /v1/admin/tenants` for automated tenant provisioning).
 - Set channel modes to `REAL` only when valid credentials are present:
   - `PINGU_EMAIL_MODE=REAL` (`RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `RESEND_WEBHOOK_SECRET`)
   - `PINGU_SMS_MODE=REAL` (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`)
@@ -19,15 +22,17 @@ Copy [.env.example](../.env.example) to `.env` and configure production values:
 
 ---
 
-## 2. Provisioning a Production Admin API Key
+## 2. Provisioning a Production Tenant & Admin API Key
 
-Because `pingu_dev_key` is rejected in `NODE_ENV=production`, provision your first production key before disabling dev access (or run a one-off Node command against `PinguDatabase` in `/app/data/pingu.db`):
+Because `pingu_dev_key` is rejected in `NODE_ENV=production`, provision your production tenant/key via CLI:
 
 ```bash
-node -e "import('./src/db/database.ts').then(({ PinguDatabase, DEFAULT_TENANT_ID }) => { const db = new PinguDatabase(process.env.PINGU_DB_PATH); console.log(db.createApiKey({ tenant_id: DEFAULT_TENANT_ID, name: 'Prod Admin', role: 'ADMIN' })); db.close(); })"
+npm run tenant:create -- --name "Acme Corp" --role ADMIN
 ```
 
-Store the returned plaintext `pingu_...` token in your secrets manager and revoke/rotate keys via `/v1/auth/keys`.
+Or enable `PINGU_BOOTSTRAP_TOKEN` (`>= 16` chars) and call `POST /v1/admin/tenants` with `X-Bootstrap-Token: <token>`.
+
+Store the returned plaintext `pingu_...` token in your secrets manager (or sign in via the Dashboard **PINGU Sign In** gate) and manage additional keys via `/v1/auth/keys`.
 
 ---
 
@@ -38,16 +43,18 @@ docker compose up -d --build
 ```
 
 - Data persists in the `pingu_data` volume (`/app/data/pingu.db`).
-- Health & readiness probes:
+- Health, readiness & Prometheus metrics:
   - **Liveness:** `GET /health` → `200 { status: "ok", uptime_sec, timestamp }`
   - **Readiness:** `GET /ready` → `200 { status: "ready" }` (verifies SQLite `SELECT 1`, returns `503` if unavailable).
+  - **Metrics:** `GET /metrics` → Prometheus exposition metrics (`pingu_jobs_total`, `pingu_delivery_attempts_total`, `pingu_provider_circuit_state`).
+  - **Pre-flight smoke check:** `npm run smoke:check -- --url https://notifications.yourdomain.com`
 - Graceful shutdown: `SIGINT` / `SIGTERM` calls `app.close()`, stopping new requests, draining in-flight job locks, and closing SQLite cleanly.
 
 ---
 
 ## 4. HTTPS & Provider Webhooks (Reverse Proxy)
 
-Place PINGU behind an HTTPS-terminating reverse proxy (e.g., Caddy or Nginx) with `X-Forwarded-Proto: https` and `Host` headers preserved (required for Twilio `X-Twilio-Signature` validation):
+Place PINGU behind an HTTPS-terminating reverse proxy (starter configs in [deploy/Caddyfile](../deploy/Caddyfile) and [deploy/nginx.conf](../deploy/nginx.conf)) with `X-Forwarded-Proto: https` and `Host` headers preserved (required for Twilio `X-Twilio-Signature` validation):
 
 - **Resend Webhook URL:** `https://notifications.yourdomain.com/v1/webhooks/inbound/resend`
 - **Twilio StatusCallback URL:** `https://notifications.yourdomain.com/v1/webhooks/inbound/twilio`

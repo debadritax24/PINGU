@@ -78,7 +78,9 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - Rejects `POST /v1/simulator/run` and `POST /v1/providers/:providerId/simulate` with `409` if any targeted channel is configured in `REAL` mode.
 - **Encrypted Per-Tenant Provider Credentials & Auto-Reconciliation**:
   - Migration v4 (`encrypted_provider_credentials`) adds `credentials_enc` and `credentials_updated_at` to `provider_configs`.
-  - `src/security/cryptoVault.ts` encrypts/decrypts JSON credential blobs using AES-256-GCM (`PINGU_ENCRYPTION_KEY`, with a local dev fallback when not in production).
+  - `src/security/cryptoVault.ts` encrypts/decrypts JSON credential blobs using AES-256-GCM (`PINGU_ENCRYPTION_KEY`; fails closed in `NODE_ENV=production` if unset/weak).
+  - Outbound client webhooks retry up to 3 times with backoff outside job locks, record outcomes in `outbound_webhook_deliveries` (`GET /v1/tenant/webhook/deliveries`), and support secret rotation via `POST /v1/tenant/webhook/rotate-secret`.
+  - Observability & bootstrap: `GET /metrics` exposes Prometheus metrics (optionally protected by `PINGU_METRICS_TOKEN`); `POST /v1/admin/tenants` (gated by `PINGU_BOOTSTRAP_TOKEN`) and `scripts/provision-tenant.ts` provision tenants with seeded providers.
   - Admin-only `PUT /v1/providers/:providerId/credentials` and `DELETE /v1/providers/:providerId/credentials` store/clear tenant credentials; `GET /v1/providers/health` exposes only `has_tenant_credentials` and `configured`, never plaintext secrets.
   - `ResendEmailAdapter` and `TwilioSmsAdapter` implement `getStatus()` for `RECONCILIATION_REQUIRED` jobs; `NotificationOrchestrator.reconcilePendingJobs()` runs on each `tickScheduler()` cycle to automatically resolve uncertain deliveries when `provider_msg_id` is available.
 - **JSDoc + Cron Gotcha**: Never write `*/` (such as `*/step` or `*/5`) inside `/** ... */` block comments in `.ts` files—TypeScript parses `*/` as the end of the comment block.

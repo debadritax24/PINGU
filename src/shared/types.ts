@@ -252,3 +252,17 @@ export interface TenantInfo {
   webhook_url: string | null;
   created_at: string;
 }
+
+export interface OutboundWebhookDelivery {
+  id: string;
+  tenant_id: string;
+  event_id: string;
+  event_type: string;
+  target_url: string;
+  status: 'DELIVERED' | 'FAILED';
+  http_status: number | null;
+  attempt_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}

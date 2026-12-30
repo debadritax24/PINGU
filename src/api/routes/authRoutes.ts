@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { PinguDatabase } from '../../db/database.ts';
 import { validateOutboundWebhookUrl } from '../../security/ssrf.ts';
+import { timingSafeEqualStrings } from '../../security/webhookAuth.ts';
 import type { ApiKeyRole } from '../../shared/types.ts';
 import { requireRole } from '../middleware/auth.ts';
 
@@ -119,4 +120,67 @@ export function registerAuthRoutes(app: FastifyInstance, db: PinguDatabase): voi
       return { webhook_url: trimmedUrl };
     }
   );
+
+  app.post(
+    '/v1/tenant/webhook/rotate-secret',
+    { preHandler: requireRole(['ADMIN']) },
+    async (request, reply) => {
+      const secret = db.rotateTenantWebhookSecret(request.auth!.tenantId);
+      if (!secret) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Tenant not found' } });
+      }
+      return { webhook_secret: secret };
+    }
+  );
+
+  app.get('/v1/tenant/webhook/deliveries', async (request, reply) => {
+    const q = request.query as Record<string, string | undefined>;
+    const rawLimit = q['limit'];
+    let limit = 25;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        return reply.status(400).send({
+          error: { code: 'INVALID_REQUEST', message: 'limit must be a positive integer' },
+        });
+      }
+      limit = parsed;
+    }
+    return { items: db.listOutboundWebhookDeliveries(request.auth!.tenantId, limit) };
+  });
+
+  app.post('/v1/admin/tenants', async (request, reply) => {
+    const expectedBootstrap = (process.env['PINGU_BOOTSTRAP_TOKEN'] ?? '').trim();
+    const provided =
+      typeof request.headers['x-bootstrap-token'] === 'string'
+        ? request.headers['x-bootstrap-token'].trim()
+        : '';
+
+    if (
+      expectedBootstrap.length < 16 ||
+      !provided ||
+      !timingSafeEqualStrings(provided, expectedBootstrap)
+    ) {
+      return reply.status(403).send({
+        error: {
+          code: 'FORBIDDEN',
+          message: 'Tenant bootstrap provisioning is disabled or X-Bootstrap-Token is invalid',
+        },
+      });
+    }
+
+    const body = (request.body ?? {}) as { name?: string; role?: ApiKeyRole };
+    if (!body.name?.trim()) {
+      return reply.status(400).send({
+        error: { code: 'INVALID_REQUEST', message: 'name is required' },
+      });
+    }
+
+    const role: ApiKeyRole =
+      body.role === 'ADMIN' || body.role === 'DEVELOPER' || body.role === 'VIEWER'
+        ? body.role
+        : 'ADMIN';
+    const created = db.createTenantWithKey({ name: body.name.trim(), role });
+    return reply.status(201).send(created);
+  });
 }

@@ -201,6 +201,10 @@ function makeMockApi() {
     if (url.startsWith('/v1/templates')) return ok({ items: [] });
     if (url.startsWith('/v1/schedules')) return ok({ items: [] });
     if (url.startsWith('/v1/simulator/runs')) return ok({ items: [] });
+    if (url.startsWith('/v1/tenant/webhook/deliveries')) return ok({ items: [] });
+    if (url === '/v1/tenant/webhook/rotate-secret' && method === 'POST') {
+      return ok({ webhook_secret: 'whsec_rotated_secret_123' });
+    }
     if (url.startsWith('/v1/logs')) return ok({ items: [] });
     if (url === '/v1/tenant') {
       return ok({ id: 'ten_default_pingu', name: 'PINGU Demo', webhook_url: null, created_at: '2026-12-26T00:00:00Z' });
@@ -425,5 +429,26 @@ describe('PINGU SaaS Dashboard Frontend', () => {
     expect((screen.getByLabelText('Email Subject') as HTMLInputElement).value).toBe('Old Subj');
     fireEvent.click(screen.getByRole('button', { name: 'New Template' }));
     expect((screen.getByLabelText('Email Subject') as HTMLInputElement).value).not.toBe('Old Subj');
+  });
+
+  it('supports webhook secret rotation, Sign Out, and the PINGU Sign In gate', async () => {
+    vi.stubGlobal('fetch', makeMockApi());
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('Total Notifications')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Settings & API Keys' }));
+    await waitFor(() => expect(screen.getByText('Outbound Webhook Deliveries (0)')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate Signing Secret' }));
+    await waitFor(() => expect(screen.getByText('whsec_rotated_secret_123')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    await waitFor(() => expect(screen.getByText('PINGU Sign In')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText('Bearer API Key'), {
+      target: { value: 'pingu_prod_key_123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+    await waitFor(() => expect(screen.getByText('Total Notifications')).toBeInTheDocument());
   });
 });

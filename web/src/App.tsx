@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getApiKey,
   pinguApi,
+  setApiKey,
   type AnalyticsSummary,
   type ApiKeyRecord,
   type DeliveryLog,
   type FallbackPolicy,
   type NotificationJob,
   type NotificationTemplate,
+  type OutboundWebhookDelivery,
   type ProviderHealth,
   type RecurringSchedule,
   type TenantInfo,
@@ -151,10 +153,12 @@ function readPageFromHash(): PageId {
 }
 
 export default function App() {
-  const [page, setPage] = useState<PageId>(() => {
-    if (!getApiKey()) return 'settings';
-    return readPageFromHash();
-  });
+  const [hasSessionKey, setHasSessionKey] = useState<boolean>(() => Boolean(getApiKey()));
+  const [loginKeyInput, setLoginKeyInput] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
+
+  const [page, setPage] = useState<PageId>(() => readPageFromHash());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -182,6 +186,7 @@ export default function App() {
   const [logs, setLogs] = useState<DeliveryLog[]>([]);
   const [tenant, setTenant] = useState<TenantInfo | null>(null);
   const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
+  const [webhookDeliveries, setWebhookDeliveries] = useState<OutboundWebhookDelivery[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -239,14 +244,14 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     if (!getApiKey()) {
-      setErrorMsg('No API key configured. Enter your Bearer API key in Settings & API Keys.');
+      setHasSessionKey(false);
       setLoading(false);
       return;
     }
     if (isRefreshingRef.current) return;
     isRefreshingRef.current = true;
     try {
-      const [an, pr, po, tp, jb, sc, lg, tn, ak, sim] = await Promise.all([
+      const [an, pr, po, tp, jb, sc, lg, tn, ak, sim, wd] = await Promise.all([
         pinguApi.getAnalytics(),
         pinguApi.listProviders(),
         pinguApi.listPolicies(),
@@ -257,6 +262,7 @@ export default function App() {
         pinguApi.getTenant(),
         pinguApi.listApiKeys(),
         pinguApi.listSimulatorRuns(),
+        pinguApi.listWebhookDeliveries(),
       ]);
       setAnalytics(an);
       setProviders(pr.items);
@@ -268,6 +274,7 @@ export default function App() {
       setTenant(tn);
       setApiKeys(ak.items);
       setSimulatorRuns(sim.items);
+      setWebhookDeliveries(wd.items);
       setErrorMsg(null);
 
       const targetJobId =
@@ -369,7 +376,86 @@ export default function App() {
     }
   };
 
+  const handleSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = loginKeyInput.trim();
+    if (!candidate) return;
+    setLoginSubmitting(true);
+    setLoginError(null);
+    setApiKey(candidate);
+    try {
+      await pinguApi.getTenant();
+      setLoginKeyInput('');
+      setHasSessionKey(true);
+      setLoading(true);
+      await refreshAll();
+    } catch (err) {
+      setApiKey('');
+      setHasSessionKey(false);
+      setLoginError(err instanceof Error ? err.message : 'Invalid API key');
+    } finally {
+      setLoginSubmitting(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    setApiKey('');
+    setHasSessionKey(false);
+    setTenant(null);
+    setApiKeys([]);
+    setJobs([]);
+    setSelectedJob(null);
+    setPage('dashboard');
+    try {
+      window.location.hash = '';
+    } catch {
+      // ignore
+    }
+  };
+
   const meta = PAGE_LABELS[page];
+
+  if (!hasSessionKey) {
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          background: 'var(--bg)',
+        }}
+      >
+        <section className="card" style={{ width: '100%', maxWidth: 420 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+            <img src="/pingu-mascot.jpg" alt="PINGU mascot" className="mascot-thumb" />
+            <div>
+              <h1 style={{ margin: 0, fontSize: '1.25rem' }}>PINGU Sign In</h1>
+              <div className="kpi-sub">Enter your tenant Bearer API key to access the console.</div>
+            </div>
+          </div>
+          {loginError && <ErrorBanner message={loginError} />}
+          <form onSubmit={handleSignIn}>
+            <div className="form-group">
+              <label htmlFor="login-api-key">Bearer API Key</label>
+              <input
+                id="login-api-key"
+                type="password"
+                placeholder="pingu_..."
+                value={loginKeyInput}
+                onChange={(e) => setLoginKeyInput(e.target.value)}
+                required
+              />
+            </div>
+            <button className="btn" type="submit" disabled={loginSubmitting} style={{ width: '100%' }}>
+              {loginSubmitting ? 'Verifying...' : 'Sign In'}
+            </button>
+          </form>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="layout">
@@ -616,6 +702,8 @@ export default function App() {
                 <SettingsPage
                   tenant={tenant}
                   apiKeys={apiKeys}
+                  webhookDeliveries={webhookDeliveries}
+                  onSignOut={handleSignOut}
                   theme={theme}
                   onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
                   defaultTimezone={defaultTimezone}

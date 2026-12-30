@@ -25,6 +25,17 @@ export function runOnlineBackup(
     db.close();
   }
 
+  // Verify snapshot integrity before pruning older backups
+  const verifyDb = new DatabaseSync(destPath, { readOnly: true });
+  try {
+    const row = verifyDb.prepare('PRAGMA integrity_check;').get();
+    if (!row || row.integrity_check !== 'ok') {
+      throw new Error(`Backup integrity check failed: ${JSON.stringify(row)}`);
+    }
+  } finally {
+    verifyDb.close();
+  }
+
   // Prune older backups beyond retainCount
   if (retainCount > 0) {
     const files = fs
@@ -46,5 +57,5 @@ const isCliEntry =
 
 if (isCliEntry) {
   const out = runOnlineBackup();
-  console.log(`PINGU SQLite online backup created: ${out}`);
+  console.log(`PINGU SQLite online backup created & verified: ${out}`);
 }

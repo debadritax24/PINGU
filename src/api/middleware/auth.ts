@@ -52,7 +52,11 @@ export function extractApiKey(request: FastifyRequest): string | null {
 export function requireAuth(db: PinguDatabase, rateLimiter: TenantRateLimiter) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
     const url = request.url.split('?')[0] ?? '';
-    if (!url.startsWith('/v1/') || url.startsWith('/v1/webhooks/inbound/')) {
+    if (
+      !url.startsWith('/v1/') ||
+      url.startsWith('/v1/webhooks/inbound/') ||
+      url === '/v1/admin/tenants'
+    ) {
       return;
     }
 

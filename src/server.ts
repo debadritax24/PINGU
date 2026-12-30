@@ -1,7 +1,10 @@
 import { buildPinguServer } from './api/server.ts';
+import { assertProductionEncryptionKey } from './security/cryptoVault.ts';
 
 const port = Number(process.env['PORT'] ?? 3000);
 const host = process.env['HOST'] ?? '0.0.0.0';
+
+assertProductionEncryptionKey();
 
 if (process.env['NODE_ENV'] === 'production' && process.env['PINGU_ALLOW_DEV_KEY'] === 'true') {
   console.warn(
@@ -13,9 +16,12 @@ if (process.env['NODE_ENV'] === 'production' && process.env['PINGU_ALLOW_DEV_KEY
   );
 }
 
+const logLevel = (process.env['PINGU_LOG_LEVEL'] ?? 'info').trim();
+
 const { app } = await buildPinguServer({
   dbPath: process.env['PINGU_DB_PATH'],
   pollIntervalMs: Number(process.env['PINGU_POLL_MS'] ?? 1000),
+  logger: logLevel === 'silent' ? false : { level: logLevel },
 });
 
 let shuttingDown = false;

@@ -357,4 +357,36 @@ export function applyAdditiveMigrations(db: DatabaseSync): void {
       throw err;
     }
   }
+
+  if (!applied.has(7)) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS outbound_webhook_deliveries (
+          id TEXT PRIMARY KEY,
+          tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          event_id TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          target_url TEXT NOT NULL,
+          status TEXT NOT NULL,
+          http_status INTEGER,
+          attempt_count INTEGER NOT NULL DEFAULT 1,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbound_deliveries_tenant
+          ON outbound_webhook_deliveries(tenant_id, created_at DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        7,
+        'outbound_webhook_deliveries',
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
 }

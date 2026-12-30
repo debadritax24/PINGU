@@ -5,13 +5,16 @@ import {
   setApiKey,
   type ApiKeyRecord,
   type ApiKeyRole,
+  type OutboundWebhookDelivery,
   type TenantInfo,
 } from '../api.ts';
-import { StatusBadge } from '../components/UiPrimitives.tsx';
+import { EmptyState, StatusBadge } from '../components/UiPrimitives.tsx';
 
 export function SettingsPage({
   tenant,
   apiKeys,
+  webhookDeliveries = [],
+  onSignOut,
   theme,
   onToggleTheme,
   defaultTimezone,
@@ -21,6 +24,8 @@ export function SettingsPage({
 }: {
   tenant: TenantInfo | null;
   apiKeys: ApiKeyRecord[];
+  webhookDeliveries?: OutboundWebhookDelivery[];
+  onSignOut?: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   defaultTimezone: string;
@@ -30,6 +35,7 @@ export function SettingsPage({
 }) {
   const [activeClientKey, setActiveClientKey] = useState(getApiKey());
   const [webhookUrl, setWebhookUrl] = useState(tenant?.webhook_url ?? '');
+  const [revealedWebhookSecret, setRevealedWebhookSecret] = useState<string | null>(null);
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyRole, setNewKeyRole] = useState<ApiKeyRole>('DEVELOPER');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
@@ -51,6 +57,16 @@ export function SettingsPage({
       await pinguApi.updateTenantWebhook(webhookUrl.trim() || null);
       notify('success', 'Updated tenant outbound webhook URL.');
       await onRefresh();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRotateWebhookSecret = async () => {
+    try {
+      const res = await pinguApi.rotateTenantWebhookSecret();
+      setRevealedWebhookSecret(res.webhook_secret);
+      notify('info', 'Rotated outbound webhook signing secret. Copy it now.');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
@@ -136,10 +152,74 @@ export function SettingsPage({
                 onChange={(e) => setWebhookUrl(e.target.value)}
               />
             </div>
-            <button className="btn btn-sm" type="submit">
-              Save Webhook URL
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button className="btn btn-sm" type="submit">
+                Save Webhook URL
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                onClick={() => void handleRotateWebhookSecret()}
+              >
+                Rotate Signing Secret
+              </button>
+            </div>
           </form>
+
+          {revealedWebhookSecret && (
+            <div
+              className="timeline-item"
+              style={{
+                marginTop: 12,
+                borderColor: 'var(--green)',
+                background: 'rgba(34, 197, 94, 0.08)',
+              }}
+            >
+              <div className="kpi-label" style={{ color: 'var(--green)' }}>
+                New Webhook Signing Secret (Shown Once — Copy Now)
+              </div>
+              <div className="mono" style={{ marginTop: 6, wordBreak: 'break-all' }}>
+                {revealedWebhookSecret}
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                style={{ marginTop: 8 }}
+                onClick={() => setRevealedWebhookSecret(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </section>
+
+        <section className="card">
+          <div className="section-header">
+            <h3>Outbound Webhook Deliveries ({webhookDeliveries.length})</h3>
+          </div>
+          {webhookDeliveries.length === 0 ? (
+            <EmptyState message="No outbound webhook deliveries recorded yet." />
+          ) : (
+            <div className="timeline-list">
+              {webhookDeliveries.slice(0, 8).map((d) => (
+                <div key={d.id} className="timeline-item">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong className="mono">{d.event_type}</strong>
+                    <StatusBadge status={d.status} />
+                  </div>
+                  <div className="kpi-sub mono" style={{ marginTop: 4 }}>
+                    HTTP {d.http_status ?? '—'} · attempts: {d.attempt_count} ·{' '}
+                    {new Date(d.created_at).toLocaleString()}
+                  </div>
+                  {d.error_message && (
+                    <div style={{ color: 'var(--red)', fontSize: '0.8rem', marginTop: 4 }}>
+                      {d.error_message}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="card">
@@ -156,9 +236,16 @@ export function SettingsPage({
                 onChange={(e) => setActiveClientKey(e.target.value)}
               />
             </div>
-            <button className="btn btn-sm" type="submit">
-              Apply Token
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button className="btn btn-sm" type="submit">
+                Apply Token
+              </button>
+              {onSignOut && (
+                <button className="btn btn-sm btn-ghost" type="button" onClick={onSignOut}>
+                  Sign Out
+                </button>
+              )}
+            </div>
           </form>
         </section>
       </div>

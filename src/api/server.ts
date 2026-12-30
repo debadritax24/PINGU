@@ -11,7 +11,8 @@ import { registerAuthRoutes } from './routes/authRoutes.ts';
 import { registerNotificationRoutes } from './routes/notificationsRoutes.ts';
 import { registerProviderAndSimulatorRoutes } from './routes/providersRoutes.ts';
 import { registerWebhookRoutes } from './routes/webhooksRoutes.ts';
-import { requireAuth, TenantRateLimiter } from './middleware/auth.ts';
+import { extractApiKey, requireAuth, TenantRateLimiter } from './middleware/auth.ts';
+import { timingSafeEqualStrings } from '../security/webhookAuth.ts';
 
 export interface BuildServerOptions {
   dbPath?: string;
@@ -20,6 +21,8 @@ export interface BuildServerOptions {
   startScheduler?: boolean;
   rateLimitMax?: number;
   corsOrigins?: string[] | false;
+  logger?: boolean | { level?: string };
+  trustProxy?: boolean;
   outboundFetch?: typeof globalThis.fetch;
   outboundWebhookTimeoutMs?: number;
   onOutboundEvent?: OrchestratorOptions['onOutboundEvent'];
@@ -67,8 +70,22 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     60_000
   );
 
+  const loggerConfig =
+    options.logger === true
+      ? {
+          level: process.env['PINGU_LOG_LEVEL'] ?? 'info',
+          redact: ['req.headers.authorization', 'req.headers["x-api-key"]', 'req.headers["x-bootstrap-token"]'],
+        }
+      : options.logger && typeof options.logger === 'object'
+        ? {
+            level: options.logger.level ?? 'info',
+            redact: ['req.headers.authorization', 'req.headers["x-api-key"]', 'req.headers["x-bootstrap-token"]'],
+          }
+        : false;
+
   const app = Fastify({
-    logger: false,
+    logger: loggerConfig,
+    trustProxy: options.trustProxy ?? process.env['PINGU_TRUST_PROXY'] === 'true',
     bodyLimit: MAX_REQUEST_BODY_BYTES, // 256 KB request size limit
   });
   await app.register(cors, { origin: resolveCorsOrigins(options.corsOrigins) });
@@ -185,6 +202,51 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
         service: 'pingu',
       });
     }
+  });
+
+  app.get('/metrics', async (request, reply) => {
+    const metricsToken = (process.env['PINGU_METRICS_TOKEN'] ?? '').trim();
+    if (metricsToken) {
+      const provided = extractApiKey(request);
+      if (!provided || !timingSafeEqualStrings(provided, metricsToken)) {
+        return reply.status(401).send({
+          error: { code: 'UNAUTHORIZED', message: 'Invalid metrics Bearer token' },
+        });
+      }
+    }
+
+    const snap = db.getGlobalMetricsSnapshot();
+    const health = breaker.getHealthStatuses(snap.allProviders);
+    const lines: string[] = [
+      '# HELP pingu_process_uptime_seconds Process uptime in seconds',
+      '# TYPE pingu_process_uptime_seconds gauge',
+      `pingu_process_uptime_seconds ${Math.floor(process.uptime())}`,
+      '# HELP pingu_jobs_total Total notification jobs by status',
+      '# TYPE pingu_jobs_total gauge',
+    ];
+    for (const row of snap.jobsByStatus) {
+      lines.push(`pingu_jobs_total{status="${row.status}"} ${row.count}`);
+    }
+    lines.push(
+      '# HELP pingu_delivery_attempts_total Total delivery attempts by channel and status',
+      '# TYPE pingu_delivery_attempts_total counter'
+    );
+    for (const row of snap.attemptsByChannelStatus) {
+      lines.push(
+        `pingu_delivery_attempts_total{channel="${row.channel}",status="${row.status}"} ${row.count}`
+      );
+    }
+    lines.push(
+      '# HELP pingu_provider_circuit_state Provider circuit breaker state (0=CLOSED, 1=HALF_OPEN, 2=OPEN)',
+      '# TYPE pingu_provider_circuit_state gauge'
+    );
+    for (const p of health) {
+      const val = p.circuit_state === 'OPEN' ? 2 : p.circuit_state === 'HALF_OPEN' ? 1 : 0;
+      lines.push(
+        `pingu_provider_circuit_state{provider_config_id="${p.provider_config_id}",provider_name="${p.provider_name}",channel="${p.channel}"} ${val}`
+      );
+    }
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(`${lines.join('\n')}\n`);
   });
 
   registerAuthRoutes(app, db);

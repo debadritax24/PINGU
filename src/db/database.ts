@@ -19,6 +19,7 @@ import type {
   NotificationJob,
   NotificationPayload,
   NotificationTemplate,
+  OutboundWebhookDelivery,
   PolicyPriority,
   ProviderConfig,
   ProviderHealthRecord,
@@ -1569,6 +1570,101 @@ export class PinguDatabase {
 
   public updateTenantWebhook(tenantId: string, webhookUrl: string | null): void {
     this.db.prepare('UPDATE tenants SET webhook_url = ? WHERE id = ?').run(webhookUrl, tenantId);
+  }
+
+  public rotateTenantWebhookSecret(tenantId: string): string | null {
+    const existing = this.getTenant(tenantId);
+    if (!existing) return null;
+    const nextSecret = `whsec_${crypto.randomBytes(16).toString('hex')}`;
+    this.db.prepare('UPDATE tenants SET webhook_secret = ? WHERE id = ?').run(nextSecret, tenantId);
+    return nextSecret;
+  }
+
+  public recordOutboundWebhookDelivery(entry: {
+    tenant_id: string;
+    event_id: string;
+    event_type: string;
+    target_url: string;
+    status: 'DELIVERED' | 'FAILED';
+    http_status: number | null;
+    attempt_count: number;
+    error_message: string | null;
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO outbound_webhook_deliveries (
+          id, tenant_id, event_id, event_type, target_url, status, http_status,
+          attempt_count, error_message, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        `owh_${crypto.randomBytes(6).toString('hex')}`,
+        entry.tenant_id,
+        entry.event_id,
+        entry.event_type,
+        entry.target_url,
+        entry.status,
+        entry.http_status,
+        entry.attempt_count,
+        entry.error_message,
+        now,
+        now
+      );
+  }
+
+  public listOutboundWebhookDeliveries(
+    tenantId: string,
+    limit: number = 25
+  ): OutboundWebhookDelivery[] {
+    const safeLimit = Math.min(Math.max(limit, 1), 100);
+    return this.db
+      .prepare(
+        `SELECT * FROM outbound_webhook_deliveries
+         WHERE tenant_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(tenantId, safeLimit) as unknown as OutboundWebhookDelivery[];
+  }
+
+  public getGlobalMetricsSnapshot(): {
+    jobsByStatus: Array<{ status: string; count: number }>;
+    attemptsByChannelStatus: Array<{ channel: string; status: string; count: number }>;
+    allProviders: ProviderConfig[];
+  } {
+    const jobsByStatus = this.db
+      .prepare('SELECT status, COUNT(*) as count FROM notification_jobs GROUP BY status')
+      .all() as Array<{ status: string; count: number }>;
+    const attemptsByChannelStatus = this.db
+      .prepare('SELECT channel, status, COUNT(*) as count FROM delivery_attempts GROUP BY channel, status')
+      .all() as Array<{ channel: string; status: string; count: number }>;
+    const provRows = this.db
+      .prepare(
+        'SELECT id, tenant_id, channel, provider_name, is_active, credentials_enc, created_at FROM provider_configs'
+      )
+      .all() as Array<{
+      id: string;
+      tenant_id: string;
+      channel: Channel;
+      provider_name: string;
+      is_active: number;
+      credentials_enc: string | null;
+      created_at: string;
+    }>;
+    return {
+      jobsByStatus,
+      attemptsByChannelStatus,
+      allProviders: provRows.map((r) => ({
+        id: r.id,
+        tenant_id: r.tenant_id,
+        channel: r.channel,
+        provider_name: r.provider_name,
+        is_active: Boolean(r.is_active),
+        has_tenant_credentials: Boolean(r.credentials_enc),
+        created_at: r.created_at,
+      })),
+    };
   }
 
   public verifyApiKey(rawKey: string): { tenantId: string; apiKeyId: string; role: ApiKeyRole } | null {

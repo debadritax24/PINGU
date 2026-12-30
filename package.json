@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "test:web": "vitest run --config web/vitest.config.ts",
-    "db:backup": "node scripts/backup.mjs"
+    "db:backup": "node scripts/backup.mjs",
+    "tenant:create": "node scripts/provision-tenant.ts",
+    "smoke:check": "node scripts/smoke-check.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",

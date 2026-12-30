@@ -1,9 +1,21 @@
 import crypto from 'node:crypto';
 
+const DEV_FALLBACK_KEY = 'pingu-dev-vault-key-change-in-production';
+
+export function assertProductionEncryptionKey(): string {
+  const raw = process.env['PINGU_ENCRYPTION_KEY']?.trim();
+  if (process.env['NODE_ENV'] === 'production') {
+    if (!raw || raw === DEV_FALLBACK_KEY || raw.length < 16) {
+      throw new Error(
+        'PINGU_ENCRYPTION_KEY must be set to a strong secret (>= 16 chars) in production'
+      );
+    }
+  }
+  return raw || DEV_FALLBACK_KEY;
+}
+
 function deriveKey(): Buffer {
-  const raw =
-    process.env['PINGU_ENCRYPTION_KEY']?.trim() ||
-    'pingu-dev-vault-key-change-in-production';
+  const raw = assertProductionEncryptionKey();
   return crypto.createHash('sha256').update(raw).digest();
 }
 

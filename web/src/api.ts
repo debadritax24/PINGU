@@ -15,6 +15,7 @@ import type {
   NotificationJob as BaseNotificationJob,
   NotificationPayload,
   NotificationTemplate,
+  OutboundWebhookDelivery,
   PolicyPriority,
   ProviderConfig,
   ProviderHealthStatus,
@@ -41,6 +42,7 @@ export type {
   JobStatus,
   NotificationPayload,
   NotificationTemplate,
+  OutboundWebhookDelivery,
   PolicyPriority,
   ProviderConfig,
   ProviderHealthStatus,
@@ -107,6 +109,13 @@ export const pinguApi = {
       method: 'PUT',
       body: JSON.stringify({ webhook_url }),
     }),
+  rotateTenantWebhookSecret: () =>
+    apiFetch<{ webhook_secret: string }>('/v1/tenant/webhook/rotate-secret', {
+      method: 'POST',
+      body: '{}',
+    }),
+  listWebhookDeliveries: (limit: number = 20) =>
+    apiFetch<{ items: OutboundWebhookDelivery[] }>(`/v1/tenant/webhook/deliveries?limit=${limit}`),
   listApiKeys: () => apiFetch<{ items: ApiKeyRecord[] }>('/v1/auth/keys'),
   createApiKey: (payload: { name: string; role: ApiKeyRole; expires_at?: string | null }) =>
     apiFetch<{ api_key: string; record: ApiKeyRecord }>('/v1/auth/keys', {

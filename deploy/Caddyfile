@@ -1,0 +1,11 @@
+# Example Caddy reverse-proxy configuration for PINGU with automatic HTTPS.
+# Replace notifications.yourdomain.com with your public domain.
+
+notifications.yourdomain.com {
+	encode gzip
+
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up Host {host}
+	}
+}

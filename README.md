@@ -48,9 +48,14 @@ flowchart LR
 PINGU/
 ├── .github/workflows/
 │   └── ci.yml                      # GitHub Actions verification pipeline
+├── deploy/
+│   ├── Caddyfile                   # Caddy HTTPS reverse-proxy template
+│   └── nginx.conf                  # Nginx HTTPS reverse-proxy template
 ├── docs/                           # Architecture, PRD, DB, API, and provider specs
 ├── scripts/
-│   └── backup.mjs                  # Online SQLite VACUUM INTO backup & retention script
+│   ├── backup.mjs                  # Online SQLite VACUUM INTO + integrity_check backup script
+│   ├── provision-tenant.ts         # CLI tenant + API key provisioning script
+│   └── smoke-check.ts              # Production config & endpoint smoke-check script
 ├── src/
 │   ├── adapters/                   # Channel adapters (MOCK | REAL | DISABLED)
 │   │   ├── adapterUtils.ts         # Shared delegating base adapter & response helpers
@@ -150,8 +155,14 @@ npm run build
 # Build and start hardened container stack (works with or without .env)
 docker compose up --build -d
 
-# Create an online SQLite backup (WAL-safe VACUUM INTO)
+# Create an online SQLite backup (WAL-safe VACUUM INTO + PRAGMA integrity_check)
 npm run db:backup
+
+# Provision a new tenant & initial ADMIN API key
+npm run tenant:create -- --name "Acme Corp" --role ADMIN
+
+# Run production pre-flight configuration & health check
+npm run smoke:check -- --url http://127.0.0.1:3000
 ```
 
 ---

@@ -1452,13 +1452,14 @@ export class NotificationOrchestrator {
       return;
     }
 
-    const task = this.deliverOutboundWebhook(event, webhookUrl, secret).finally(() => {
+    const task = this.deliverOutboundWebhook(tenantId, event, webhookUrl, secret).finally(() => {
       this.pendingWebhooks.delete(task);
     });
     this.pendingWebhooks.add(task);
   }
 
   private async deliverOutboundWebhook(
+    tenantId: string,
     event: OutboundWebhookEvent,
     webhookUrl: string | null,
     secret: string | null
@@ -1480,38 +1481,95 @@ export class NotificationOrchestrator {
 
     const controller = new AbortController();
     this.outboundAbortControllers.add(controller);
+    const maxAttempts = 3;
+    let attemptCount = 0;
+    let lastHttpStatus: number | null = null;
+    let lastError: string | null = null;
+    let delivered = false;
+
     try {
       const check = await validateOutboundWebhookUrl(webhookUrl, { resolveDns: true });
       if (!check.ok) {
-        return;
+        lastError = check.reason ?? 'Blocked outbound URL';
+      } else {
+        const rawBody = JSON.stringify(event);
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (this.stopped || controller.signal.aborted) break;
+          attemptCount = attempt;
+
+          const unixTs = Math.floor(Date.now() / 1000);
+          const sig = crypto
+            .createHmac('sha256', secret)
+            .update(`${unixTs}.${rawBody}`)
+            .digest('hex');
+
+          const signal = AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(this.outboundWebhookTimeoutMs),
+          ]);
+
+          try {
+            const res = await this.outboundFetch(webhookUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-PINGU-Signature': `t=${unixTs},v1=${sig}`,
+              },
+              body: rawBody,
+              redirect: 'error',
+              signal,
+            });
+            lastHttpStatus = res.status;
+            if (res.ok) {
+              delivered = true;
+              lastError = null;
+              break;
+            }
+            lastError = `HTTP ${res.status}`;
+            if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+              break;
+            }
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : String(err);
+            if (this.stopped || controller.signal.aborted) {
+              break;
+            }
+          }
+
+          if (attempt < maxAttempts && !this.stopped && !controller.signal.aborted) {
+            const delayMs = Math.max(10, Math.min(2000, attempt * Math.max(20, Math.round(this.timeScaleMs * 0.25))));
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, delayMs);
+              controller.signal.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+          }
+        }
       }
-
-      const rawBody = JSON.stringify(event);
-      const unixTs = Math.floor(Date.now() / 1000);
-      const sig = crypto
-        .createHmac('sha256', secret)
-        .update(`${unixTs}.${rawBody}`)
-        .digest('hex');
-
-      const signal = AbortSignal.any([
-        controller.signal,
-        AbortSignal.timeout(this.outboundWebhookTimeoutMs),
-      ]);
-
-      await this.outboundFetch(webhookUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-PINGU-Signature': `t=${unixTs},v1=${sig}`,
-        },
-        body: rawBody,
-        redirect: 'error',
-        signal,
-      });
-    } catch {
-      // Non-blocking outbound webhook delivery
     } finally {
       this.outboundAbortControllers.delete(controller);
+      if (!this.stopped) {
+        try {
+          this.db.recordOutboundWebhookDelivery({
+            tenant_id: tenantId,
+            event_id: event.event_id,
+            event_type: event.event_type,
+            target_url: webhookUrl,
+            status: delivered ? 'DELIVERED' : 'FAILED',
+            http_status: lastHttpStatus,
+            attempt_count: Math.max(1, attemptCount),
+            error_message: delivered ? null : lastError,
+          });
+        } catch {
+          // Ignore if DB closed during shutdown
+        }
+      }
     }
   }
 }
