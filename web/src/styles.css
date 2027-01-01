@@ -723,7 +723,7 @@ tr.clickable:hover {
 }
 
 .toast {
-  background: var(--panel);
+  background: #fcfcf9;
   border: 1px solid var(--border);
   border-left: 4px solid var(--accent);
   color: var(--text);
@@ -732,6 +732,10 @@ tr.clickable:hover {
   box-shadow: var(--shadow);
   font-size: 0.84rem;
   opacity: 1;
+}
+
+[data-theme='dark'] .toast {
+  background: #1b231f;
 }
 
 .toast.error {

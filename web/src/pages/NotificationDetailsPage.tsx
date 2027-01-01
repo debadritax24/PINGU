@@ -37,7 +37,21 @@ export function NotificationDetailsPage({
         <button className="btn btn-sm btn-ghost" onClick={onBack}>
           ← Back to Notifications
         </button>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            className="btn btn-sm btn-ghost"
+            onClick={() =>
+              void pinguApi
+                .duplicateNotification(job.id)
+                .then((res) => {
+                  notify('success', `Duplicated as ${res.notification_id}`);
+                  return onRefresh();
+                })
+                .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
+            }
+          >
+            Duplicate
+          </button>
           {(job.status === 'SCHEDULED' || job.status === 'QUEUED' || job.status === 'RETRY_WAIT') && (
             <button
               className="btn btn-sm btn-danger"

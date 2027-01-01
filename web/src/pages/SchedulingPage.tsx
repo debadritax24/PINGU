@@ -27,6 +27,7 @@ export function SchedulingPage({
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error' | 'info', msg: string) => void;
 }) {
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('Daily Appointment Digest');
   const [cron, setCron] = useState('0 9 * * *');
   const [timezone, setTimezone] = useState(defaultTimezone || 'UTC');
@@ -44,23 +45,52 @@ export function SchedulingPage({
   const upcomingJobs = jobs.filter((j) => j.status === 'SCHEDULED');
   const expiredOrCanceled = jobs.filter((j) => j.status === 'EXPIRED' || j.status === 'CANCELED');
 
-  const handleCreateSchedule = async (e: React.FormEvent) => {
+  const resetForm = () => {
+    setEditingId(null);
+    setName('Daily Appointment Digest');
+    setCron('0 9 * * *');
+    setTimezone(defaultTimezone || 'UTC');
+    setPolicyId(policies[0]?.id ?? 'pol_payment_alert');
+    setTemplateId(templates[0]?.id ?? '');
+    setEmail('ops@example.com');
+    setPhoneSms('+919876543210');
+  };
+
+  const startEdit = (sch: RecurringSchedule) => {
+    setEditingId(sch.id);
+    setName(sch.name);
+    setCron(sch.cron_expression);
+    setTimezone(sch.timezone);
+    setPolicyId(sch.policy_id);
+    setTemplateId(sch.template_id ?? '');
+    setEmail(sch.recipient.email ?? '');
+    setPhoneSms(sch.recipient.phone_sms ?? sch.recipient.phone_whatsapp ?? '');
+  };
+
+  const handleSubmitSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    const payload = {
+      name,
+      cron_expression: cron,
+      timezone,
+      policy_id: policyId,
+      template_id: templateId || null,
+      recipient: {
+        email: email || undefined,
+        phone_sms: phoneSms || undefined,
+        phone_whatsapp: phoneSms || undefined,
+      },
+      variables: { customer_name: 'Team', amount: 'INR 1,000', reference: 'CRON' },
+    };
     try {
-      await pinguApi.createSchedule({
-        name,
-        cron_expression: cron,
-        timezone,
-        policy_id: policyId,
-        template_id: templateId || null,
-        recipient: {
-          email: email || undefined,
-          phone_sms: phoneSms || undefined,
-          phone_whatsapp: phoneSms || undefined,
-        },
-        variables: { customer_name: 'Team', amount: 'INR 1,000', reference: 'CRON' },
-      });
-      notify('success', `Recurring schedule "${name}" created.`);
+      if (editingId) {
+        await pinguApi.updateSchedule(editingId, payload);
+        notify('success', `Recurring schedule "${name}" updated.`);
+        resetForm();
+      } else {
+        await pinguApi.createSchedule(payload);
+        notify('success', `Recurring schedule "${name}" created.`);
+      }
       await onRefresh();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
@@ -82,9 +112,9 @@ export function SchedulingPage({
     <div className="grid-asymmetric">
       <section className="card">
         <div className="section-header">
-          <h3>Create Recurring Schedule</h3>
+          <h3>{editingId ? 'Edit Recurring Schedule' : 'Create Recurring Schedule'}</h3>
         </div>
-        <form onSubmit={handleCreateSchedule}>
+        <form onSubmit={handleSubmitSchedule}>
           <div className="form-group">
             <label htmlFor="sch-name">Schedule Name</label>
             <input id="sch-name" value={name} onChange={(e) => setName(e.target.value)} required />
@@ -130,9 +160,16 @@ export function SchedulingPage({
               <input id="sch-phone" value={phoneSms} onChange={(e) => setPhoneSms(e.target.value)} />
             </div>
           </div>
-          <button className="btn" type="submit" style={{ width: '100%' }}>
-            Create Recurring Schedule
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn" type="submit" style={{ flex: 1 }}>
+              {editingId ? 'Save Changes' : 'Create Recurring Schedule'}
+            </button>
+            {editingId && (
+              <button className="btn btn-ghost" type="button" onClick={resetForm}>
+                Cancel
+              </button>
+            )}
+          </div>
         </form>
       </section>
 
@@ -158,8 +195,14 @@ export function SchedulingPage({
                       {new Date(sch.next_run_at).toLocaleString()}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                     <StatusBadge status={sch.status} />
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => startEdit(sch)}
+                    >
+                      Edit
+                    </button>
                     {sch.status === 'ACTIVE' ? (
                       <button
                         className="btn btn-sm btn-ghost"
@@ -191,6 +234,21 @@ export function SchedulingPage({
                         Resume
                       </button>
                     )}
+                    <button
+                      className="btn btn-sm btn-danger"
+                      onClick={() =>
+                        void pinguApi
+                          .deleteSchedule(sch.id)
+                          .then(() => {
+                            if (editingId === sch.id) resetForm();
+                            notify('info', `Deleted "${sch.name}"`);
+                            return onRefresh();
+                          })
+                          .catch((err) => notify('error', err instanceof Error ? err.message : String(err)))
+                      }
+                    >
+                      Delete
+                    </button>
                   </div>
                 </div>
               ))}

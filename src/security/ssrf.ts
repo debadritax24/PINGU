@@ -124,7 +124,7 @@ export type DnsLookupFn = (
 
 export async function validateOutboundWebhookUrl(
   rawUrl: string,
-  options: { resolveDns?: boolean; lookupFn?: DnsLookupFn } = {}
+  options: { resolveDns?: boolean; lookupFn?: DnsLookupFn; failClosedOnDnsError?: boolean } = {}
 ): Promise<{ ok: boolean; reason?: string }> {
   let parsed: URL;
   try {
@@ -163,6 +163,7 @@ export async function validateOutboundWebhookUrl(
   }
 
   if (options.resolveDns) {
+    const failClosed = options.failClosedOnDnsError ?? process.env['NODE_ENV'] === 'production';
     const lookup = options.lookupFn ?? ((h, opts) => dns.lookup(h, opts));
     try {
       const addresses = await lookup(host, { all: true });
@@ -172,7 +173,10 @@ export async function validateOutboundWebhookUrl(
         }
       }
     } catch {
-      // Allow syntax-valid public hostnames when DNS is unavailable in offline/test environments.
+      if (failClosed) {
+        return { ok: false, reason: 'webhook_url hostname could not be resolved' };
+      }
+      // Allow syntax-valid public hostnames when DNS is unavailable in non-production/test environments.
     }
   }
 

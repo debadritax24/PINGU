@@ -204,6 +204,11 @@ export const pinguApi = {
     }),
   cancelNotification: (id: string) =>
     apiFetch(`/v1/notifications/${id}/cancel`, { method: 'POST', body: '{}' }),
+  duplicateNotification: (id: string, scheduled_at?: string | null) =>
+    apiFetch<{ notification_id: string; status: string }>(`/v1/notifications/${id}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify(scheduled_at !== undefined ? { scheduled_at } : {}),
+    }),
   reconcileNotification: (id: string, resolution: 'delivered' | 'failed', reason?: string) =>
     apiFetch(`/v1/notifications/${id}/reconcile`, {
       method: 'POST',
@@ -215,6 +220,15 @@ export const pinguApi = {
     apiFetch<RecurringSchedule>('/v1/schedules', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  updateSchedule: (id: string, payload: unknown) =>
+    apiFetch<RecurringSchedule>(`/v1/schedules/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteSchedule: (id: string) =>
+    apiFetch<{ id: string; deleted: boolean }>(`/v1/schedules/${id}`, {
+      method: 'DELETE',
     }),
   pauseSchedule: (id: string) =>
     apiFetch(`/v1/schedules/${id}/pause`, { method: 'POST', body: '{}' }),

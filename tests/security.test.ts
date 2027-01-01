@@ -240,6 +240,24 @@ describe('Security Hardening Regression Tests', () => {
     });
     assert.equal(dnsBlocked.ok, false);
 
+    const dnsFailClosed = await validateOutboundWebhookUrl('https://unresolvable.example.com/hook', {
+      resolveDns: true,
+      failClosedOnDnsError: true,
+      lookupFn: async () => {
+        throw new Error('ENOTFOUND');
+      },
+    });
+    assert.equal(dnsFailClosed.ok, false);
+
+    const dnsDevFallback = await validateOutboundWebhookUrl('https://offline-dev.example.com/hook', {
+      resolveDns: true,
+      failClosedOnDnsError: false,
+      lookupFn: async () => {
+        throw new Error('ENOTFOUND');
+      },
+    });
+    assert.equal(dnsDevFallback.ok, true);
+
     const validRes = await ctx.app.inject({
       method: 'PUT',
       url: '/v1/tenant/webhook',
