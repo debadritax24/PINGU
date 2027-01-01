@@ -23,6 +23,36 @@ export interface MetaWhatsAppConfig {
   defaultLanguage: string;
 }
 
+export type WhatsAppProviderKind = 'meta' | 'twilio';
+
+export interface TwilioWhatsAppConfig {
+  mode: ProviderMode;
+  accountSid: string;
+  authToken: string;
+  fromNumber: string;
+}
+
+export function getWhatsAppProvider(): WhatsAppProviderKind {
+  const raw = (process.env['PINGU_WHATSAPP_PROVIDER'] ?? 'meta').trim().toLowerCase();
+  return raw === 'twilio' ? 'twilio' : 'meta';
+}
+
+export function normalizeWhatsAppAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return trimmed.toLowerCase().startsWith('whatsapp:') ? trimmed : `whatsapp:${trimmed}`;
+}
+
+export function getTwilioWhatsAppConfig(): TwilioWhatsAppConfig {
+  const rawFrom = (process.env['TWILIO_WHATSAPP_FROM'] ?? '').trim();
+  return {
+    mode: parseMode(process.env['PINGU_WHATSAPP_MODE']),
+    accountSid: (process.env['TWILIO_ACCOUNT_SID'] ?? '').trim(),
+    authToken: (process.env['TWILIO_AUTH_TOKEN'] ?? '').trim(),
+    fromNumber: normalizeWhatsAppAddress(rawFrom),
+  };
+}
+
 function parseMode(raw: string | undefined): ProviderMode {
   const upper = (raw ?? 'MOCK').trim().toUpperCase();
   if (upper === 'REAL' || upper === 'DISABLED' || upper === 'MOCK') {
@@ -84,6 +114,17 @@ export function validateChannelProviderConfig(channel: Channel): {
     if (!cfg.accountSid) return { mode: cfg.mode, valid: false, reason: 'Missing TWILIO_ACCOUNT_SID' };
     if (!cfg.authToken) return { mode: cfg.mode, valid: false, reason: 'Missing TWILIO_AUTH_TOKEN' };
     if (!cfg.fromNumber) return { mode: cfg.mode, valid: false, reason: 'Missing TWILIO_FROM_NUMBER' };
+    return { mode: cfg.mode, valid: true };
+  }
+
+  if (getWhatsAppProvider() === 'twilio') {
+    const cfg = getTwilioWhatsAppConfig();
+    if (cfg.mode !== 'REAL') return { mode: cfg.mode, valid: cfg.mode === 'MOCK' };
+    if (!cfg.accountSid) return { mode: cfg.mode, valid: false, reason: 'Missing TWILIO_ACCOUNT_SID' };
+    if (!cfg.authToken) return { mode: cfg.mode, valid: false, reason: 'Missing TWILIO_AUTH_TOKEN' };
+    if (!cfg.fromNumber) {
+      return { mode: cfg.mode, valid: false, reason: 'Missing TWILIO_WHATSAPP_FROM' };
+    }
     return { mode: cfg.mode, valid: true };
   }
 

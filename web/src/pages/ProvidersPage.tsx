@@ -31,11 +31,20 @@ const PROVIDER_LABELS: Record<
     ],
   },
   whatsapp: {
-    title: 'Meta WhatsApp Cloud API',
-    envVars: ['PINGU_WHATSAPP_MODE', 'META_WA_ACCESS_TOKEN', 'META_WA_PHONE_NUMBER_ID'],
+    title: 'WhatsApp (Meta Cloud API / Twilio)',
+    envVars: [
+      'PINGU_WHATSAPP_MODE',
+      'PINGU_WHATSAPP_PROVIDER',
+      'META_WA_ACCESS_TOKEN',
+      'META_WA_PHONE_NUMBER_ID',
+      'TWILIO_WHATSAPP_FROM',
+    ],
     fields: [
-      { key: 'access_token', label: 'Meta Access Token', secret: true, placeholder: 'EAAG...' },
-      { key: 'phone_number_id', label: 'Phone Number ID', placeholder: '104958...' },
+      { key: 'access_token', label: 'Meta Access Token (meta)', secret: true, placeholder: 'EAAG...' },
+      { key: 'phone_number_id', label: 'Meta Phone Number ID (meta)', placeholder: '104958...' },
+      { key: 'account_sid', label: 'Twilio Account SID (twilio)', placeholder: 'AC...' },
+      { key: 'auth_token', label: 'Twilio Auth Token (twilio)', secret: true, placeholder: '••••••••' },
+      { key: 'from_number', label: 'Twilio WhatsApp From (twilio)', placeholder: 'whatsapp:+14155238886' },
     ],
   },
 };

@@ -42,8 +42,11 @@ Each channel is controlled independently via environment variables (see [.env.ex
 
 ---
 
-## 4. WhatsApp — Meta Cloud API (`src/adapters/whatsappAdapter.ts`)
+## 4. WhatsApp — Meta Cloud API or Twilio (`src/adapters/whatsappAdapter.ts`, `src/adapters/twilioAdapter.ts`)
 
+Select the WhatsApp transport using `PINGU_WHATSAPP_PROVIDER=meta` (default) or `PINGU_WHATSAPP_PROVIDER=twilio`.
+
+### 4a. Meta WhatsApp Cloud API (`PINGU_WHATSAPP_PROVIDER=meta`)
 - **Required Env Vars:** `META_WA_ACCESS_TOKEN`, `META_WA_PHONE_NUMBER_ID`
 - **Optional Env Vars:** `META_WA_BUSINESS_ACCOUNT_ID`, `META_WA_APP_SECRET`, `META_WA_VERIFY_TOKEN`, `META_WA_DEFAULT_LANG` (default `en_US`)
 - **API Behavior:** `POST https://graph.facebook.com/v21.0/{PHONE_NUMBER_ID}/messages`. Sends approved WhatsApp templates (`type: "template"`) when `providerTemplateId` is present, or `type: "text"` otherwise. Returns `ACCEPTED_ASYNC` with `messages[0].id` (`wamid...`).
@@ -51,3 +54,9 @@ Each channel is controlled independently via environment variables (see [.env.ex
 - **Webhook Endpoints:**
   - `GET /v1/webhooks/inbound/meta_wa` — Handles Meta `hub.mode=subscribe` & `hub.challenge` verification using `META_WA_VERIFY_TOKEN`.
   - `POST /v1/webhooks/inbound/meta_wa` — Verifies `X-Hub-Signature-256` against raw request body using `META_WA_APP_SECRET`, and parses `entry[0].changes[0].value.statuses[0]`.
+
+### 4b. Twilio WhatsApp Alternative (`PINGU_WHATSAPP_PROVIDER=twilio`)
+Useful when you already have a Twilio account and do not have Meta Business/WhatsApp Cloud API access.
+- **Required Env Vars:** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` (shared with Twilio SMS), `TWILIO_WHATSAPP_FROM` (e.g., `whatsapp:+14155238886` for the Twilio Sandbox or an approved sender).
+- **API Behavior:** Calls `POST https://api.twilio.com/2010-04-01/Accounts/{SID}/Messages.json` with `whatsapp:`-prefixed `To` and `From` addresses. Returns `ACCEPTED_ASYNC` with the Twilio `MessageSid` and supports `getStatus()` reconciliation.
+- **Webhook Endpoint:** `POST /v1/webhooks/inbound/twilio_wa` (or `/v1/webhooks/inbound/whatsapp` when `PINGU_WHATSAPP_PROVIDER=twilio`) — verifies `X-Twilio-Signature` using `TWILIO_AUTH_TOKEN` and parses form-encoded status callbacks (`delivered`/`read`/`failed`/`undelivered`).

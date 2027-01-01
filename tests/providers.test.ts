@@ -2,10 +2,16 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { afterEach, describe, it } from 'node:test';
 import { CHANNEL_ADAPTERS } from '../src/adapters/channelAdapters.ts';
+import { validateChannelProviderConfig } from '../src/adapters/providerConfig.ts';
 import { ResendEmailAdapter, verifyResendSvixSignature } from '../src/adapters/resendAdapter.ts';
-import { TwilioSmsAdapter, verifyTwilioSignature } from '../src/adapters/twilioAdapter.ts';
+import {
+  TwilioSmsAdapter,
+  TwilioWhatsAppAdapter,
+  verifyTwilioSignature,
+} from '../src/adapters/twilioAdapter.ts';
 import { MetaWhatsAppAdapter } from '../src/adapters/whatsappAdapter.ts';
 import { buildPinguServer, type PinguAppContext } from '../src/api/server.ts';
+import { resolveInboundProvider } from '../src/security/webhookAuth.ts';
 
 function mockFetch(
   status: number,
@@ -521,6 +527,96 @@ describe('Real Provider Adapters (Mocked HTTP)', () => {
         mockFetch(200, { sid: 'SM_3', status: 'queued' })
       );
       assert.equal(await queuedSms.getStatus('SM_3'), 'pending');
+    });
+  });
+
+  describe('TwilioWhatsAppAdapter', () => {
+    it('validates config and routes whatsapp webhooks to twilio_wa when PINGU_WHATSAPP_PROVIDER=twilio', () => {
+      process.env['PINGU_WHATSAPP_PROVIDER'] = 'twilio';
+      process.env['PINGU_WHATSAPP_MODE'] = 'REAL';
+      delete process.env['TWILIO_WHATSAPP_FROM'];
+      process.env['TWILIO_ACCOUNT_SID'] = 'AC_wa_test';
+      process.env['TWILIO_AUTH_TOKEN'] = 'tok_wa_test';
+
+      const missingFrom = validateChannelProviderConfig('whatsapp');
+      assert.equal(missingFrom.valid, false);
+      assert.equal(missingFrom.reason, 'Missing TWILIO_WHATSAPP_FROM');
+
+      process.env['TWILIO_WHATSAPP_FROM'] = '+14155238886';
+      assert.equal(validateChannelProviderConfig('whatsapp').valid, true);
+      assert.deepEqual(resolveInboundProvider('whatsapp'), {
+        canonical: 'twilio_wa',
+        channel: 'whatsapp',
+      });
+      assert.deepEqual(resolveInboundProvider('twilio_wa'), {
+        canonical: 'twilio_wa',
+        channel: 'whatsapp',
+      });
+    });
+
+    it('sends whatsapp:-prefixed Twilio form payload and supports status lookup + webhook parsing', async () => {
+      process.env['PINGU_WHATSAPP_PROVIDER'] = 'twilio';
+      process.env['PINGU_WHATSAPP_MODE'] = 'REAL';
+      process.env['TWILIO_ACCOUNT_SID'] = 'AC_wa_test';
+      process.env['TWILIO_AUTH_TOKEN'] = 'tok_wa_test';
+      process.env['TWILIO_WHATSAPP_FROM'] = '+14155238886';
+      process.env['PINGU_PUBLIC_URL'] = 'https://notify.example.com';
+
+      let capturedBody = '';
+      const adapter = new TwilioWhatsAppAdapter(CHANNEL_ADAPTERS.whatsapp, (async (_url, init) => {
+        capturedBody = String(init?.body ?? '');
+        return new Response(JSON.stringify({ sid: 'SM_wa_123' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof globalThis.fetch);
+
+      const res = await adapter.send(
+        { channel: 'whatsapp', to: '+919876543210', body: 'Hello via Twilio WA' },
+        'NORMAL',
+        1
+      );
+      assert.equal(res.outcome, 'ACCEPTED_ASYNC');
+      if (res.outcome === 'ACCEPTED_ASYNC') {
+        assert.equal(res.providerMsgId, 'SM_wa_123');
+      }
+      const params = new URLSearchParams(capturedBody);
+      assert.equal(params.get('To'), 'whatsapp:+919876543210');
+      assert.equal(params.get('From'), 'whatsapp:+14155238886');
+      assert.equal(
+        params.get('StatusCallback'),
+        'https://notify.example.com/v1/webhooks/inbound/twilio_wa'
+      );
+
+      assert.deepEqual(
+        adapter.parseWebhook({ MessageSid: 'SM_wa_123', MessageStatus: 'read' }),
+        { providerMsgId: 'SM_wa_123', status: 'delivered' }
+      );
+
+      const statusAdapter = new TwilioWhatsAppAdapter(
+        CHANNEL_ADAPTERS.whatsapp,
+        mockFetch(200, { sid: 'SM_wa_123', status: 'read' })
+      );
+      assert.equal(await statusAdapter.getStatus('SM_wa_123'), 'delivered');
+    });
+
+    it('returns PROVIDER_MISCONFIGURED in REAL mode without credentials', async () => {
+      process.env['PINGU_WHATSAPP_PROVIDER'] = 'twilio';
+      process.env['PINGU_WHATSAPP_MODE'] = 'REAL';
+      delete process.env['TWILIO_ACCOUNT_SID'];
+      delete process.env['TWILIO_AUTH_TOKEN'];
+      delete process.env['TWILIO_WHATSAPP_FROM'];
+
+      const adapter = new TwilioWhatsAppAdapter(CHANNEL_ADAPTERS.whatsapp);
+      const res = await adapter.send(
+        { channel: 'whatsapp', to: '+919876543210', body: 'Hello' },
+        'NORMAL',
+        1
+      );
+      assert.equal(res.outcome, 'ERROR');
+      if (res.outcome === 'ERROR') {
+        assert.equal(res.errorCode, 'PROVIDER_MISCONFIGURED');
+      }
     });
   });
 });

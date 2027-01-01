@@ -3,6 +3,9 @@
 **Project:** PINGU — Scheduled Multi-Channel Notification Fallback Engine  
 **Version:** 1.0  
 
+> **Implementation Note (Current Single-Node Runtime vs. Scale-Out Target):**  
+> This document outlines PINGU's long-term horizontally scalable architecture (**PostgreSQL + Redis/BullMQ**). The **current implemented runtime** preserves the same component boundaries, state machine, and adapter contracts as a modular monolith using **Fastify 5 + React 19/Vite 6 + `node:sqlite` (WAL mode) + persistent in-process scheduler/leases + SQLite-backed circuit breaker** (`src/api/`, `src/engine/`, `src/db/`, `src/adapters/`). See [DEPLOYMENT.md](./DEPLOYMENT.md) for when to migrate to PostgreSQL + Redis/BullMQ.
+
 ---
 
 ## 1. Architectural Overview

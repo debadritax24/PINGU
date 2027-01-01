@@ -10,8 +10,9 @@ import type {
   RecipientInfo,
   SimulationMode,
 } from '../shared/types.ts';
+import { getWhatsAppProvider } from './providerConfig.ts';
 import { ResendEmailAdapter } from './resendAdapter.ts';
-import { TwilioSmsAdapter } from './twilioAdapter.ts';
+import { TwilioSmsAdapter, TwilioWhatsAppAdapter } from './twilioAdapter.ts';
 import { MetaWhatsAppAdapter } from './whatsappAdapter.ts';
 
 export interface RenderedChannelMessage {
@@ -307,8 +308,71 @@ class BaseSimulatedAdapter implements ChannelAdapter {
   }
 }
 
+class WhatsAppRouterAdapter implements ChannelAdapter {
+  public readonly channel = 'whatsapp' as const;
+  private readonly meta: MetaWhatsAppAdapter;
+  private readonly twilio: TwilioWhatsAppAdapter;
+
+  constructor(mockAdapter: ChannelAdapter) {
+    this.meta = new MetaWhatsAppAdapter(mockAdapter);
+    this.twilio = new TwilioWhatsAppAdapter(mockAdapter);
+  }
+
+  private active(): ChannelAdapter {
+    return getWhatsAppProvider() === 'twilio' ? this.twilio : this.meta;
+  }
+
+  public getMode(): ProviderMode {
+    return this.active().getMode();
+  }
+
+  public getContact(recipient: RecipientInfo): string | undefined {
+    return this.active().getContact(recipient);
+  }
+
+  public validateContact(contact: string): { valid: boolean; reason?: string } {
+    return this.active().validateContact(contact);
+  }
+
+  public renderPayload(
+    recipient: RecipientInfo,
+    payload: NotificationPayload,
+    template?: NotificationTemplate
+  ): RenderedChannelMessage {
+    return this.active().renderPayload(recipient, payload, template);
+  }
+
+  public send(
+    message: RenderedChannelMessage,
+    simulationMode: SimulationMode,
+    attemptNumber: number,
+    idempotencyKey?: string,
+    credentialOverrides?: Record<string, string> | null
+  ): Promise<AdapterSendOutcome> {
+    return this.active().send(
+      message,
+      simulationMode,
+      attemptNumber,
+      idempotencyKey,
+      credentialOverrides
+    );
+  }
+
+  public async getStatus(
+    providerMsgId: string,
+    credentialOverrides?: Record<string, string> | null
+  ): Promise<'delivered' | 'failed' | 'pending' | 'unknown'> {
+    const adapter = this.active();
+    return adapter.getStatus ? adapter.getStatus(providerMsgId, credentialOverrides) : 'unknown';
+  }
+
+  public parseWebhook(body: Record<string, unknown>): NormalizedWebhookReceipt {
+    return this.active().parseWebhook(body);
+  }
+}
+
 export const CHANNEL_ADAPTERS: Record<Channel, ChannelAdapter> = {
-  whatsapp: new MetaWhatsAppAdapter(new BaseSimulatedAdapter('whatsapp', 'wa')),
+  whatsapp: new WhatsAppRouterAdapter(new BaseSimulatedAdapter('whatsapp', 'wa')),
   sms: new TwilioSmsAdapter(new BaseSimulatedAdapter('sms', 'sm')),
   email: new ResendEmailAdapter(new BaseSimulatedAdapter('email', 'em')),
 };

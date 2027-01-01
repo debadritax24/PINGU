@@ -1125,7 +1125,7 @@ describe('PINGU Scheduled Multi-Channel Notification Fallback Engine', () => {
       method: 'POST',
       url: '/v1/notifications',
       payload: {
-        policy_id: 'pol_appointment_reminder',
+        policy_id: 'pol_sim_email_sms_wa',
         recipient: { email: 'reconcile@example.com' },
       },
     });

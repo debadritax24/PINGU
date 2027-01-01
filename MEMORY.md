@@ -36,7 +36,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - `ChannelAdapter` supports three explicit execution modes (`MOCK` | `REAL` | `DISABLED`) via `PINGU_EMAIL_MODE`, `PINGU_SMS_MODE`, `PINGU_WHATSAPP_MODE` (`src/adapters/providerConfig.ts`). `REAL` never silently falls back to `MOCK`.
   - **Email:** `ResendEmailAdapter` (`src/adapters/resendAdapter.ts`) calling Resend REST API + Svix HMAC-SHA256 webhook verification.
   - **SMS:** `TwilioSmsAdapter` (`src/adapters/twilioAdapter.ts`) calling Twilio Messages REST API + `X-Twilio-Signature` HMAC-SHA1 & `application/x-www-form-urlencoded` parsing.
-  - **WhatsApp:** `MetaWhatsAppAdapter` (`src/adapters/whatsappAdapter.ts`) calling Meta Graph API v21.0 + `X-Hub-Signature-256` & `hub.challenge` verification.
+  - **WhatsApp:** `WhatsAppRouterAdapter` (`src/adapters/channelAdapters.ts`) routes to `MetaWhatsAppAdapter` (`src/adapters/whatsappAdapter.ts`, Meta Graph API v21.0 + `X-Hub-Signature-256` & `hub.challenge`) by default (`PINGU_WHATSAPP_PROVIDER=meta`), or `TwilioWhatsAppAdapter` (`src/adapters/twilioAdapter.ts`, `whatsapp:`-prefixed Twilio Messages API + `X-Twilio-Signature` via `/v1/webhooks/inbound/twilio_wa`) when `PINGU_WHATSAPP_PROVIDER=twilio`.
   - Raw request bodies are preserved in `request.rawBody` for `/v1/webhooks/inbound/*` (`src/api/server.ts`) and `extractProviderMessageId` correlates native Resend, Twilio, and Meta IDs.
 - **Simulation & Fault-Injection Hooks (`src/adapters/channelAdapters.ts`)**:
   - Provider simulation modes via `POST /v1/providers/:providerId/simulate`: `NORMAL`, `TRANSIENT_ERROR`, `PROVIDER_OUTAGE`, `PERMANENT_ERROR`, `ASYNC_TIMEOUT`, `UNCERTAIN_TIMEOUT`.

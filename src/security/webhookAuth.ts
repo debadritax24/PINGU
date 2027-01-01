@@ -1,11 +1,17 @@
 import crypto from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { getMetaWhatsAppConfig, getResendConfig, getTwilioConfig } from '../adapters/providerConfig.ts';
+import {
+  getMetaWhatsAppConfig,
+  getResendConfig,
+  getTwilioConfig,
+  getTwilioWhatsAppConfig,
+  getWhatsAppProvider,
+} from '../adapters/providerConfig.ts';
 import { verifyResendSvixSignature } from '../adapters/resendAdapter.ts';
 import { verifyTwilioSignature } from '../adapters/twilioAdapter.ts';
 import type { Channel } from '../shared/types.ts';
 
-export type CanonicalInboundProvider = 'resend' | 'twilio' | 'meta_wa';
+export type CanonicalInboundProvider = 'resend' | 'twilio' | 'twilio_wa' | 'meta_wa';
 
 export function resolveInboundProvider(
   provider: string
@@ -17,8 +23,17 @@ export function resolveInboundProvider(
   if (lower === 'twilio' || lower === 'sms') {
     return { canonical: 'twilio', channel: 'sms' };
   }
-  if (lower === 'meta_wa' || lower === 'whatsapp') {
+  if (lower === 'twilio_wa' || lower === 'twilio_whatsapp') {
+    return { canonical: 'twilio_wa', channel: 'whatsapp' };
+  }
+  if (lower === 'meta_wa') {
     return { canonical: 'meta_wa', channel: 'whatsapp' };
+  }
+  if (lower === 'whatsapp') {
+    return {
+      canonical: getWhatsAppProvider() === 'twilio' ? 'twilio_wa' : 'meta_wa',
+      channel: 'whatsapp',
+    };
   }
   return null;
 }
@@ -129,9 +144,17 @@ export function verifyInboundWebhookSignature(
     return verifyGenericPinguHmac(request, rawBody, [lowerProv, 'resend'], isStrict);
   }
 
-  if (resolved.canonical === 'twilio') {
-    const twilioCfg = getTwilioConfig();
-    const twilioToken = secretOverride ?? (twilioCfg.authToken || undefined);
+  if (resolved.canonical === 'twilio' || resolved.canonical === 'twilio_wa') {
+    const mode =
+      resolved.canonical === 'twilio_wa'
+        ? getTwilioWhatsAppConfig().mode
+        : getTwilioConfig().mode;
+    const twilioToken =
+      secretOverride ??
+      ((resolved.canonical === 'twilio_wa'
+        ? getTwilioWhatsAppConfig().authToken
+        : getTwilioConfig().authToken) ||
+        undefined);
     if (twilioToken) {
       const twilioSig = request.headers['x-twilio-signature'];
       if (typeof twilioSig !== 'string' || !twilioSig.trim()) {
@@ -147,10 +170,15 @@ export function verifyInboundWebhookSignature(
         twilioSig
       );
     }
-    if (twilioCfg.mode === 'REAL') {
+    if (mode === 'REAL') {
       return { ok: false, reason: 'TWILIO_AUTH_TOKEN must be configured in REAL mode' };
     }
-    return verifyGenericPinguHmac(request, rawBody, [lowerProv, 'twilio'], isStrict);
+    return verifyGenericPinguHmac(
+      request,
+      rawBody,
+      resolved.canonical === 'twilio_wa' ? [lowerProv, 'twilio_wa', 'twilio'] : [lowerProv, 'twilio'],
+      isStrict
+    );
   }
 
   const metaCfg = getMetaWhatsAppConfig();
