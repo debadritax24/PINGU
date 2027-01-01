@@ -1,8 +1,19 @@
 # Database Schema & Data Model — PINGU
 
 **Project:** PINGU — Scheduled Multi-Channel Notification Fallback Engine  
-**Target RDBMS:** PostgreSQL 15+  
-**Version:** 1.0  
+**Target RDBMS:** PostgreSQL 15+ (scale-out target)  
+**Current Implementation:** `node:sqlite` (`DatabaseSync`, WAL mode) with additive versioned migrations v1–v7 in [`src/db/schema.ts`](../src/db/schema.ts)  
+**Version:** 1.1  
+
+> **Implemented Migrations Summary (`schema_migrations`):**  
+> In addition to the core tables below, the live SQLite schema includes:  
+> - **v1 (`durable_deadlines_and_provider_health`):** `next_retry_at`, `ack_deadline_at`, `last_error`, `updated_at` on `notification_jobs`; `provider_health` table for persistent circuit-breaker state.  
+> - **v2 (`api_keys_and_rbac`):** `api_keys` table storing SHA-256 `key_hash`, `key_prefix`, `role` (`ADMIN`/`DEVELOPER`/`VIEWER`), `expires_at`, and `revoked_at`.  
+> - **v3 (`persistent_leases_and_attempt_dedupe`):** `lease_owner`, `lease_expires_at` on `notification_jobs`; unique index on `(job_id, step_order, attempt_number)` in `delivery_attempts`.  
+> - **v4 (`encrypted_provider_credentials`):** `credentials_enc` (AES-256-GCM ciphertext) and `credentials_updated_at` on `provider_configs`.  
+> - **v5 (`rotate_demo_webhook_secret`):** Replaces legacy demo webhook secrets with random per-tenant secrets.  
+> - **v6 (`analytics_indexes_and_simulator_flag`):** `is_simulator` flag and tenant/date indexes on `notification_jobs`.  
+> - **v7 (`outbound_webhook_deliveries`):** Delivery attempt log for outbound client webhooks (`status`, `http_status`, `attempt_count`, `error_message`).  
 
 ---
 

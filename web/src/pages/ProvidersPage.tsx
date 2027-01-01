@@ -143,7 +143,14 @@ export function ProvidersPage({
             const formValues = credInputs[p.provider_config_id] ?? {};
             return (
               <div key={p.provider_config_id} className="timeline-item" style={{ padding: 16 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                  }}
+                >
                   <div>
                     <strong style={{ fontSize: '1rem' }}>{meta?.title ?? p.provider_name}</strong>
                     <div className="kpi-sub mono">
@@ -198,7 +205,7 @@ export function ProvidersPage({
                 <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    className="btn btn-secondary"
+                    className="btn btn-ghost btn-sm"
                     onClick={() =>
                       setOpenEditorId(isEditorOpen ? null : p.provider_config_id)
                     }
@@ -208,7 +215,7 @@ export function ProvidersPage({
                   {p.has_tenant_credentials && (
                     <button
                       type="button"
-                      className="btn btn-danger"
+                      className="btn btn-danger btn-sm"
                       disabled={savingId === p.provider_config_id}
                       onClick={() => void handleClearCredentials(p.provider_config_id)}
                     >

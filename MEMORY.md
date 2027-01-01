@@ -73,6 +73,7 @@ This file preserves architectural decisions, conventions, engine behavior, and o
   - `npm run build` (runs `tsc --noEmit && vite build --config web/vite.config.ts`)
   - `npm test` (`node --test tests/*.test.ts`, uses `Fastify.inject()` and `timeScaleMs` for sub-second retry/ACK-timeout verification)
   - `npm run test:web` (`vitest run --config web/vitest.config.ts`, React Testing Library + `jsdom` component tests)
+  - `npm run test:e2e` (`node scripts/e2e-browser.mjs`, zero-dependency real headless Chromium CDP E2E & responsive QA against built `dist/web`, optional `--screenshots-dir`)
 - **Live Fallback Simulator (`/v1/simulator/*`, `web/src/pages/SimulatorPage.tsx`)**:
   - Uses the real `NotificationOrchestrator` and `pol_sim_email_sms_wa` (`Email → SMS → WhatsApp`) with `metadata.is_simulator = true`.
   - Rejects `POST /v1/simulator/run` and `POST /v1/providers/:providerId/simulate` with `409` if any targeted channel is configured in `REAL` mode.

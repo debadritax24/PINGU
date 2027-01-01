@@ -107,6 +107,7 @@ Returns current status, delivered channel, and full attempt/fallback history.
 ### 1.3 Reschedule or Cancel a Notification
 - **Update Schedule:** `PATCH /v1/notifications/{notification_id}` (body: `{ "scheduled_at": "..." }`) — allowed only while `status == "SCHEDULED"`.
 - **Cancel Notification:** `POST /v1/notifications/{notification_id}/cancel` — transitions `SCHEDULED` or `QUEUED` jobs to `CANCELED`. Returns `409 Conflict` if already in a terminal state.
+- **Reconcile Uncertain Notification:** `POST /v1/notifications/{notification_id}/reconcile` (body: `{ "resolution": "delivered" | "failed", "reason"?: "..." }`) — resolves `RECONCILIATION_REQUIRED` jobs manually (`ADMIN`/`DEVELOPER`).
 
 ---
 
@@ -183,20 +184,31 @@ Returns current status, delivered channel, and full attempt/fallback history.
 
 ---
 
-## 4. Provider Health & Analytics API
+## 4. Provider Health, Templates, Simulator & Analytics API
 
-- **Provider Configs:** `GET /v1/providers`, `POST /v1/providers` (ADMIN)
-- **Provider Circuit Status:** `GET /v1/providers/health` — returns `CLOSED`, `OPEN`, or `HALF_OPEN` state plus recent failure rates per provider.
-- **Delivery Metrics:** `GET /v1/analytics/summary` — returns delivery success rate, fallback recovery rate, average time-to-deliver, recent 14-day daily volume, and breakdown by channel.
+- **Provider Configs:** `GET /v1/providers`, `POST /v1/providers` (`ADMIN`)
+- **Provider Circuit Status:** `GET /v1/providers/health` — returns `CLOSED`, `OPEN`, or `HALF_OPEN` state, execution mode (`MOCK` | `REAL` | `DISABLED`), `configured`, `has_tenant_credentials`, and recent failure rates per provider (never exposes secrets).
+- **Provider Simulation:** `POST /v1/providers/{providerId}/simulate` (`ADMIN`/`DEVELOPER`, blocked with `409` in `REAL` mode).
+- **Encrypted Provider Credentials:** `PUT /v1/providers/{providerId}/credentials` and `DELETE /v1/providers/{providerId}/credentials` (`ADMIN` only; write-only AES-256-GCM vault).
+- **Templates CRUD:** `GET /v1/templates`, `POST /v1/templates`, `PATCH /v1/templates/{id}`, `DELETE /v1/templates/{id}`.
+- **Live Fallback Simulator (`MOCK` only):** `GET /v1/simulator/runs`, `POST /v1/simulator/run`, `POST /v1/simulator/reset`, `POST /v1/simulator/webhook`.
+- **Delivery Metrics:** `GET /v1/analytics/summary` — returns delivery success rate, fallback recovery rate, average time-to-deliver, recent 14-day daily volume, failure reasons, and breakdown by channel.
+
+### 4.1 Auth, Tenant & Operations Endpoints
+- **API Keys:** `GET /v1/auth/keys`, `POST /v1/auth/keys` (`ADMIN`), `POST /v1/auth/keys/{id}/rotate` (`ADMIN`), `POST /v1/auth/keys/{id}/revoke` (`ADMIN`).
+- **Tenant & Outbound Webhook:** `GET /v1/tenant`, `PUT /v1/tenant/webhook` (`ADMIN`, SSRF-validated), `POST /v1/tenant/webhook/rotate-secret` (`ADMIN`), `GET /v1/tenant/webhook/deliveries`.
+- **Bootstrap Provisioning:** `POST /v1/admin/tenants` (gated by `X-Bootstrap-Token`, requires `PINGU_BOOTSTRAP_TOKEN` `>= 16` chars).
+- **Health & Observability:** `GET /health` (liveness), `GET /ready` (SQLite readiness), `GET /metrics` (Prometheus exposition, optional `PINGU_METRICS_TOKEN` Bearer auth).
 
 ---
 
 ## 5. Webhooks
 
 ### 5.1 Inbound Provider Webhooks (Provider → PINGU)
-- `POST /v1/webhooks/inbound/{provider_name}`
-- Verifies provider signature headers (e.g., `X-Twilio-Signature`, `X-Hub-Signature-256`, AWS SNS certificate).
-- Normalizes delivery receipts (`delivered`, `bounced`, `undelivered`, `failed`) and feeds failures directly into the Fallback Orchestrator.
+- `GET /v1/webhooks/inbound/meta_wa` — Meta `hub.mode=subscribe` & `hub.challenge` verification using `META_WA_VERIFY_TOKEN`.
+- `POST /v1/webhooks/inbound/{provider_name}` — Supported providers: `resend` (Svix `v1`), `twilio` (`X-Twilio-Signature`), `twilio_wa` (`X-Twilio-Signature`), `meta_wa` (`X-Hub-Signature-256`), and generic `X-PINGU-Webhook-Signature` in non-`REAL`/non-strict mode.
+- Enforces channel binding, `±300s` replay checks where supported, and deduplicates events in `webhook_events`.
+- Normalizes delivery receipts (`delivered`, `read`, `bounced`, `undelivered`, `failed`) and feeds failures directly into the Fallback Orchestrator.
 
 ### 5.2 Outbound Client Webhooks (PINGU → Client App)
 PINGU signs outbound events using `X-PINGU-Signature: t=<unix>,v1=<hmac_sha256>`.
