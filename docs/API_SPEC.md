@@ -108,6 +108,8 @@ Returns current status, delivered channel, and full attempt/fallback history.
 - **Update Schedule:** `PATCH /v1/notifications/{notification_id}` (body: `{ "scheduled_at": "..." }`) — allowed only while `status == "SCHEDULED"`.
 - **Cancel Notification:** `POST /v1/notifications/{notification_id}/cancel` — transitions `SCHEDULED` or `QUEUED` jobs to `CANCELED`. Returns `409 Conflict` if already in a terminal state.
 - **Reconcile Uncertain Notification:** `POST /v1/notifications/{notification_id}/reconcile` (body: `{ "resolution": "delivered" | "failed", "reason"?: "..." }`) — resolves `RECONCILIATION_REQUIRED` jobs manually (`ADMIN`/`DEVELOPER`).
+- **List Delivery Attempts:** `GET /v1/notifications/{notification_id}/attempts` — returns attempt history for the notification.
+- **Duplicate Notification:** `POST /v1/notifications/{notification_id}/duplicate` (optional `{ "scheduled_at": "..." }`) — clones recipient, policy, template, and payload into a new job (`202`).
 
 ---
 
@@ -161,7 +163,7 @@ Returns current status, delivered channel, and full attempt/fallback history.
 }
 ```
 
-- **List Policies:** `GET /v1/policies`
+- **List / Get Policies:** `GET /v1/policies`, `GET /v1/policies/{policy_id}`
 - **Update Policy:** `PATCH /v1/policies/{policy_id}`
 - **Delete Policy:** `DELETE /v1/policies/{policy_id}`
 
@@ -180,6 +182,7 @@ Returns current status, delivered channel, and full attempt/fallback history.
     "variables": { "event": "Daily Standup" }
   }
   ```
+- **List / Get / Update / Delete:** `GET /v1/schedules`, `GET /v1/schedules/{schedule_id}`, `PATCH /v1/schedules/{schedule_id}`, `DELETE /v1/schedules/{schedule_id}` (`409` if referenced by existing jobs)
 - **Pause / Resume:** `POST /v1/schedules/{schedule_id}/pause` | `/resume`
 
 ---
@@ -190,7 +193,7 @@ Returns current status, delivered channel, and full attempt/fallback history.
 - **Provider Circuit Status:** `GET /v1/providers/health` — returns `CLOSED`, `OPEN`, or `HALF_OPEN` state, execution mode (`MOCK` | `REAL` | `DISABLED`), `configured`, `has_tenant_credentials`, and recent failure rates per provider (never exposes secrets).
 - **Provider Simulation:** `POST /v1/providers/{providerId}/simulate` (`ADMIN`/`DEVELOPER`, blocked with `409` in `REAL` mode).
 - **Encrypted Provider Credentials:** `PUT /v1/providers/{providerId}/credentials` and `DELETE /v1/providers/{providerId}/credentials` (`ADMIN` only; write-only AES-256-GCM vault).
-- **Templates CRUD:** `GET /v1/templates`, `POST /v1/templates`, `PATCH /v1/templates/{id}`, `DELETE /v1/templates/{id}`.
+- **Templates CRUD:** `GET /v1/templates`, `GET /v1/templates/{id}`, `POST /v1/templates`, `PATCH /v1/templates/{id}`, `DELETE /v1/templates/{id}`.
 - **Live Fallback Simulator (`MOCK` only):** `GET /v1/simulator/runs`, `POST /v1/simulator/run`, `POST /v1/simulator/reset`, `POST /v1/simulator/webhook`.
 - **Delivery Metrics:** `GET /v1/analytics/summary` — returns delivery success rate, fallback recovery rate, average time-to-deliver, recent 14-day daily volume, failure reasons, and breakdown by channel.
 

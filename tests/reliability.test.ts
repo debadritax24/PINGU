@@ -689,4 +689,218 @@ describe('Comprehensive Bug Hunt Regression Tests', () => {
       return d1.status === 'DELIVERED' && d2.status === 'DELIVERED';
     });
   });
+
+  it('deduplicates webhooks across provider aliases, resolves UNKNOWN on delayed failure, and throttles reconcilePendingJobs', async () => {
+    const ctx = await buildPinguServer({ dbPath: ':memory:', pollIntervalMs: 5000, timeScaleMs: 5 });
+    contexts.push(ctx);
+
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/providers/prv_aws_ses/simulate',
+      headers: DEV_AUTH,
+      payload: { mode: 'UNCERTAIN_TIMEOUT' },
+    });
+
+    const createRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/notifications',
+      headers: DEV_AUTH,
+      payload: {
+        policy_id: 'pol_sim_email_sms_wa',
+        recipient: { email: 'delayed@example.com', phone_sms: '+919876543210' },
+      },
+    });
+    const jobId = createRes.json().notification_id as string;
+
+    await waitFor(async () => {
+      const d = (
+        await ctx.app.inject({ method: 'GET', url: `/v1/notifications/${jobId}`, headers: DEV_AUTH })
+      ).json();
+      return d.status === 'RECONCILIATION_REQUIRED';
+    });
+
+    const attempt = ctx.db.getLatestAwaitingAttempt(jobId)!;
+    ctx.db.updateAttempt(attempt.id, { provider_msg_id: 'em_unc_1', updated_at: new Date().toISOString() });
+
+    // Throttle prevents repeated provider status lookups within cooldownMs
+    const { CHANNEL_ADAPTERS } = await import('../src/adapters/channelAdapters.ts');
+    const origGetStatus = CHANNEL_ADAPTERS.email.getStatus;
+    let calls = 0;
+    CHANNEL_ADAPTERS.email.getStatus = async () => {
+      calls += 1;
+      return 'pending';
+    };
+    try {
+      await ctx.orchestrator.reconcilePendingJobs({ cooldownMs: 60_000 });
+      await ctx.orchestrator.reconcilePendingJobs({ cooldownMs: 60_000 });
+      assert.equal(calls, 1);
+    } finally {
+      CHANNEL_ADAPTERS.email.getStatus = origGetStatus;
+    }
+
+    // Delayed failure webhook resolves UNKNOWN attempt and falls back to SMS
+    const failWh = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/webhooks/inbound/resend',
+      payload: {
+        event_id: 'evt_alias_test_1',
+        provider_msg_id: 'em_unc_1',
+        status: 'failed',
+        error_class: 'PERMANENT_RECIPIENT',
+      },
+    });
+    assert.equal(failWh.statusCode, 200);
+    assert.equal(failWh.json().action, 'FALLBACK_TRIGGERED');
+
+    // Same event sent via alias /email must be deduplicated against canonical "resend"
+    const dupAlias = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/webhooks/inbound/email',
+      payload: {
+        event_id: 'evt_alias_test_1',
+        provider_msg_id: 'em_unc_1',
+        status: 'failed',
+        error_class: 'PERMANENT_RECIPIENT',
+      },
+    });
+    assert.equal(dupAlias.statusCode, 200);
+    assert.equal(dupAlias.json().action, 'DUPLICATE_WEBHOOK_IGNORED');
+
+    await waitFor(async () => {
+      const d = (
+        await ctx.app.inject({ method: 'GET', url: `/v1/notifications/${jobId}`, headers: DEV_AUTH })
+      ).json();
+      return d.status === 'DELIVERED' && d.delivered_channel === 'sms';
+    });
+  });
+
+  it('validates policy bounds, credential allowlists, sim modes, escapes /metrics, and supports missing CRUD endpoints', async () => {
+    const ctx = await buildPinguServer({ dbPath: ':memory:', pollIntervalMs: 5000, timeScaleMs: 5 });
+    contexts.push(ctx);
+
+    // Reject invalid policy priority and out-of-range retries
+    const badPri = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/policies',
+      headers: DEV_AUTH,
+      payload: {
+        name: 'Bad Priority',
+        priority: 'INVALID',
+        steps: [{ channel: 'email', max_retries: 1, base_delay_sec: 5, max_backoff_sec: 10, ack_timeout_sec: 10 }],
+      },
+    });
+    assert.equal(badPri.statusCode, 400);
+
+    const badRetries = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/policies',
+      headers: DEV_AUTH,
+      payload: {
+        name: 'Negative Retries',
+        steps: [{ channel: 'email', max_retries: -1, base_delay_sec: 5, max_backoff_sec: 10, ack_timeout_sec: 10 }],
+      },
+    });
+    assert.equal(badRetries.statusCode, 400);
+
+    // Reject unknown credential keys and unknown simulation modes
+    const badCred = await ctx.app.inject({
+      method: 'PUT',
+      url: '/v1/providers/email/credentials',
+      headers: DEV_AUTH,
+      payload: { credentials: { arbitrary_key: 'evil' } },
+    });
+    assert.equal(badCred.statusCode, 400);
+
+    const badSim = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/providers/email/simulate',
+      headers: DEV_AUTH,
+      payload: { mode: 'BOGUS_MODE' },
+    });
+    assert.equal(badSim.statusCode, 400);
+
+    // Escape Prometheus /metrics label values against injection
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/providers',
+      headers: DEV_AUTH,
+      payload: { channel: 'email', provider_name: 'bad"} 99\npingu_evil 1' },
+    });
+    const metricsRes = await ctx.app.inject({ method: 'GET', url: '/metrics' });
+    assert.equal(metricsRes.statusCode, 200);
+    assert.ok(!metricsRes.body.includes('\npingu_evil 1'));
+    assert.ok(metricsRes.body.includes('bad\\"} 99\\npingu_evil 1'));
+
+    // GET /v1/policies/:id & GET /v1/templates/:id
+    const getPol = await ctx.app.inject({ method: 'GET', url: '/v1/policies/pol_payment_alert', headers: DEV_AUTH });
+    assert.equal(getPol.statusCode, 200);
+    const getTpl = await ctx.app.inject({ method: 'GET', url: '/v1/templates/tpl_payment_alert', headers: DEV_AUTH });
+    assert.equal(getTpl.statusCode, 200);
+
+    // Notification attempts & duplicate endpoints
+    const srcJob = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/notifications',
+      headers: DEV_AUTH,
+      payload: { policy_id: 'pol_sim_email_sms_wa', recipient: { email: 'dup@example.com' } },
+    });
+    const srcId = srcJob.json().notification_id as string;
+    const atts = await ctx.app.inject({ method: 'GET', url: `/v1/notifications/${srcId}/attempts`, headers: DEV_AUTH });
+    assert.equal(atts.statusCode, 200);
+    assert.ok(Array.isArray(atts.json().items));
+
+    const dup = await ctx.app.inject({ method: 'POST', url: `/v1/notifications/${srcId}/duplicate`, headers: DEV_AUTH });
+    assert.equal(dup.statusCode, 202);
+    assert.notEqual(dup.json().notification_id, srcId);
+
+    // Schedules: ineligible recipient -> 422; valid create -> GET/PATCH/DELETE lifecycle
+    const badSched = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/schedules',
+      headers: DEV_AUTH,
+      payload: {
+        name: 'Bad Contact',
+        policy_id: 'pol_payment_alert',
+        cron_expression: '0 9 * * *',
+        recipient: { email: 'not-an-email' },
+      },
+    });
+    assert.equal(badSched.statusCode, 422);
+
+    const goodSched = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/schedules',
+      headers: DEV_AUTH,
+      payload: {
+        name: 'Daily Digest',
+        policy_id: 'pol_payment_alert',
+        cron_expression: '0 9 * * *',
+        recipient: { email: 'ops@example.com' },
+      },
+    });
+    assert.equal(goodSched.statusCode, 201);
+    const schedId = goodSched.json().id as string;
+
+    assert.equal(
+      (await ctx.app.inject({ method: 'GET', url: `/v1/schedules/${schedId}`, headers: DEV_AUTH })).statusCode,
+      200
+    );
+    const patchedSched = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/v1/schedules/${schedId}`,
+      headers: DEV_AUTH,
+      payload: { name: 'Updated Daily Digest', cron_expression: '30 10 * * 1-5' },
+    });
+    assert.equal(patchedSched.statusCode, 200);
+    assert.equal(patchedSched.json().name, 'Updated Daily Digest');
+    assert.equal(patchedSched.json().cron_expression, '30 10 * * 1-5');
+
+    const delSched = await ctx.app.inject({
+      method: 'DELETE',
+      url: `/v1/schedules/${schedId}`,
+      headers: DEV_AUTH,
+    });
+    assert.equal(delSched.statusCode, 200);
+    assert.equal(delSched.json().deleted, true);
+  });
 });

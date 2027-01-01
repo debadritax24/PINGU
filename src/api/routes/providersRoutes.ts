@@ -7,6 +7,23 @@ import { resolveInboundProvider } from '../../security/webhookAuth.ts';
 import type { Channel, RecipientInfo, SimulationMode } from '../../shared/types.ts';
 import { requireRole } from '../middleware/auth.ts';
 
+const ALLOWED_SIMULATION_MODES = new Set<SimulationMode>([
+  'NORMAL',
+  'TRANSIENT_ERROR',
+  'PROVIDER_OUTAGE',
+  'PERMANENT_ERROR',
+  'ASYNC_TIMEOUT',
+  'UNCERTAIN_TIMEOUT',
+]);
+
+const ALLOWED_CREDENTIAL_KEYS: Record<Channel, ReadonlySet<string>> = {
+  email: new Set(['api_key', 'from_email']),
+  sms: new Set(['account_sid', 'auth_token', 'from_number']),
+  whatsapp: new Set(['access_token', 'phone_number_id', 'account_sid', 'auth_token', 'from_number']),
+};
+
+const MAX_CREDENTIAL_VALUE_LENGTH = 4096;
+
 export function registerProviderAndSimulatorRoutes(
   app: FastifyInstance,
   db: PinguDatabase,
@@ -71,7 +88,15 @@ export function registerProviderAndSimulatorRoutes(
           },
         });
       }
-      const mode = body.mode ?? 'NORMAL';
+      const mode = (body.mode ?? 'NORMAL') as SimulationMode;
+      if (!ALLOWED_SIMULATION_MODES.has(mode)) {
+        return reply.status(400).send({
+          error: {
+            code: 'INVALID_REQUEST',
+            message: `Unsupported simulation mode "${String(mode)}"`,
+          },
+        });
+      }
       breaker.setSimulationMode(match.id, mode);
       return {
         provider_config_id: match.id,
@@ -103,10 +128,29 @@ export function registerProviderAndSimulatorRoutes(
           error: { code: 'VALIDATION_ERROR', message: 'credentials object is required' },
         });
       }
+      const allowedKeys = ALLOWED_CREDENTIAL_KEYS[match.channel];
       const sanitized: Record<string, string> = {};
       for (const [k, v] of Object.entries(body.credentials)) {
+        const key = k.trim();
+        if (!allowedKeys.has(key)) {
+          return reply.status(400).send({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: `Unsupported credential field "${key}" for channel "${match.channel}"`,
+            },
+          });
+        }
         if (typeof v === 'string' && v.trim().length > 0) {
-          sanitized[k.trim()] = v.trim();
+          const trimmed = v.trim();
+          if (trimmed.length > MAX_CREDENTIAL_VALUE_LENGTH) {
+            return reply.status(400).send({
+              error: {
+                code: 'VALIDATION_ERROR',
+                message: `Credential field "${key}" exceeds maximum length`,
+              },
+            });
+          }
+          sanitized[key] = trimmed;
         }
       }
       if (Object.keys(sanitized).length === 0) {

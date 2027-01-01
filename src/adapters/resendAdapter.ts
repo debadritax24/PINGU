@@ -181,7 +181,9 @@ export class ResendEmailAdapter extends BaseDelegatingProviderAdapter {
       if (!res.ok) return 'unknown';
       const data = (await res.json()) as Record<string, unknown>;
       const lastEvent = String(data['last_event'] ?? '').toLowerCase();
-      if (lastEvent === 'delivered') return 'delivered';
+      if (lastEvent === 'delivered' || lastEvent === 'opened' || lastEvent === 'clicked') {
+        return 'delivered';
+      }
       if (lastEvent === 'bounced' || lastEvent === 'complained' || lastEvent === 'failed') {
         return 'failed';
       }

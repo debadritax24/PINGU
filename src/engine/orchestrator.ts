@@ -72,6 +72,7 @@ export class NotificationOrchestrator {
   private readonly jobLocks = new Map<string, Promise<void>>();
   private readonly pendingWebhooks = new Set<Promise<void>>();
   private readonly outboundAbortControllers = new Set<AbortController>();
+  private readonly lastReconcileAttemptMs = new Map<string, number>();
   private readonly workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
   private stopped = false;
   private isTicking = false;
@@ -501,22 +502,41 @@ export class NotificationOrchestrator {
     }
   }
 
-  public async reconcilePendingJobs(): Promise<void> {
+  public async reconcilePendingJobs(options: { force?: boolean; cooldownMs?: number } = {}): Promise<void> {
     if (this.stopped) return;
+    const cooldownMs = options.cooldownMs ?? 30_000;
+    const nowMs = Date.now();
     const jobs = this.db.findReconcilableJobs(10);
     for (const job of jobs) {
+      if (!options.force) {
+        const lastMs = this.lastReconcileAttemptMs.get(job.id) ?? 0;
+        if (nowMs - lastMs < cooldownMs) continue;
+      }
       const attempt = this.db.getLatestAwaitingAttempt(job.id);
       if (!attempt?.provider_msg_id) continue;
       const adapter = CHANNEL_ADAPTERS[attempt.channel];
       if (!adapter.getStatus) continue;
+      this.lastReconcileAttemptMs.set(job.id, nowMs);
       try {
-        const credOverrides = this.db.getDecryptedProviderCredentials(job.tenant_id, attempt.channel);
+        const credOverrides = this.db.getDecryptedProviderCredentials(
+          job.tenant_id,
+          attempt.channel,
+          attempt.provider_config_id ?? undefined
+        );
         const status = await adapter.getStatus(attempt.provider_msg_id, credOverrides);
         if (status === 'delivered' || status === 'failed') {
+          this.lastReconcileAttemptMs.delete(job.id);
           await this.reconcileJob(job.id, status, 'auto_reconciled_via_provider_lookup');
         }
       } catch {
-        // Keep RECONCILIATION_REQUIRED until next tick or operator reconciliation
+        // Keep RECONCILIATION_REQUIRED until next eligible backoff window or operator reconciliation
+      }
+    }
+    if (this.lastReconcileAttemptMs.size > 500) {
+      for (const [id, ts] of this.lastReconcileAttemptMs.entries()) {
+        if (nowMs - ts > Math.max(cooldownMs * 4, 120_000)) {
+          this.lastReconcileAttemptMs.delete(id);
+        }
       }
     }
   }
@@ -652,7 +672,11 @@ export class NotificationOrchestrator {
         const message = adapter.renderPayload(job.recipient, job.payload, template);
         const simMode = this.breaker.getSimulationMode(step.provider_config_id);
         const adapterMode = adapter.getMode();
-        const credOverrides = this.db.getDecryptedProviderCredentials(job.tenant_id, channel);
+        const credOverrides = this.db.getDecryptedProviderCredentials(
+          job.tenant_id,
+          channel,
+          step.provider_config_id
+        );
         let result;
         try {
           result = await adapter.send(message, simMode, attemptNumber, attemptId, credOverrides);
@@ -978,8 +1002,9 @@ export class NotificationOrchestrator {
       .update(JSON.stringify(body))
       .digest('hex');
     const externalEventId = String(body['event_id'] ?? `${providerMsgId}:${receipt.status}`);
+    const canonicalProvider = resolvedProvider.canonical;
     const isNewWebhook = this.db.recordWebhookEventIfNew({
-      provider_name: providerName,
+      provider_name: canonicalProvider,
       external_event_id: externalEventId,
       provider_msg_id: providerMsgId,
       payload_hash: payloadHash,
@@ -1052,13 +1077,13 @@ export class NotificationOrchestrator {
         return;
       }
 
-      // Failure webhook
+      // Failure webhook (also resolves UNKNOWN attempts waiting for reconciliation)
       if (
         job.status === 'DELIVERED' ||
         job.status === 'FAILED' ||
         job.status === 'CANCELED' ||
         job.status === 'EXPIRED' ||
-        freshAttempt.status !== 'AWAITING_ACK'
+        (freshAttempt.status !== 'AWAITING_ACK' && freshAttempt.status !== 'UNKNOWN')
       ) {
         action = 'IGNORED_STALE_STATE';
         return;
@@ -1174,6 +1199,8 @@ export class NotificationOrchestrator {
     });
 
     if (!lease.acquired) {
+      // Allow provider webhook retry if we could not acquire the job lease this time
+      this.db.deleteWebhookEvent(canonicalProvider, externalEventId);
       return { matched: true, job_id: attempt.job_id, action: 'LOCK_CONTENDED' };
     }
 

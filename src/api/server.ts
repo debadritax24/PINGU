@@ -54,6 +54,10 @@ function resolveCorsOrigins(override?: string[] | false): string[] | string | fa
   return ['http://localhost:5173', 'http://127.0.0.1:5173'];
 }
 
+function escapePromLabel(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+}
+
 export async function buildPinguServer(options: BuildServerOptions = {}): Promise<PinguAppContext> {
   const db = new PinguDatabase(options.dbPath ?? path.resolve(process.cwd(), 'data', 'pingu.db'));
   const breaker = new ProviderCircuitBreaker({ db });
@@ -133,8 +137,9 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
   // Support application/x-www-form-urlencoded for Twilio status callbacks
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
     const params = new URLSearchParams(body as string);
-    const obj: Record<string, string> = {};
+    const obj: Record<string, string> = Object.create(null);
     for (const [k, v] of params.entries()) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       obj[k] = v;
     }
     done(null, obj);
@@ -148,7 +153,12 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
       prefix: '/',
     });
     app.setNotFoundHandler((request, reply) => {
-      if (request.url.startsWith('/v1/') || request.url.startsWith('/health') || request.url.startsWith('/ready')) {
+      if (
+        request.url.startsWith('/v1/') ||
+        request.url.startsWith('/health') ||
+        request.url.startsWith('/ready') ||
+        request.url.startsWith('/metrics')
+      ) {
         return reply.status(404).send({
           error: { code: 'NOT_FOUND', message: 'Route not found' },
         });
@@ -225,7 +235,7 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
       '# TYPE pingu_jobs_total gauge',
     ];
     for (const row of snap.jobsByStatus) {
-      lines.push(`pingu_jobs_total{status="${row.status}"} ${row.count}`);
+      lines.push(`pingu_jobs_total{status="${escapePromLabel(String(row.status))}"} ${row.count}`);
     }
     lines.push(
       '# HELP pingu_delivery_attempts_total Total delivery attempts by channel and status',
@@ -233,7 +243,7 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     );
     for (const row of snap.attemptsByChannelStatus) {
       lines.push(
-        `pingu_delivery_attempts_total{channel="${row.channel}",status="${row.status}"} ${row.count}`
+        `pingu_delivery_attempts_total{channel="${escapePromLabel(String(row.channel))}",status="${escapePromLabel(String(row.status))}"} ${row.count}`
       );
     }
     lines.push(
@@ -243,7 +253,7 @@ export async function buildPinguServer(options: BuildServerOptions = {}): Promis
     for (const p of health) {
       const val = p.circuit_state === 'OPEN' ? 2 : p.circuit_state === 'HALF_OPEN' ? 1 : 0;
       lines.push(
-        `pingu_provider_circuit_state{provider_config_id="${p.provider_config_id}",provider_name="${p.provider_name}",channel="${p.channel}"} ${val}`
+        `pingu_provider_circuit_state{provider_config_id="${escapePromLabel(p.provider_config_id)}",provider_name="${escapePromLabel(p.provider_name)}",channel="${escapePromLabel(p.channel)}"} ${val}`
       );
     }
     return reply.type('text/plain; version=0.0.4; charset=utf-8').send(`${lines.join('\n')}\n`);

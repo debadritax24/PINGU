@@ -345,18 +345,34 @@ export class PinguDatabase {
 
   public getDecryptedProviderCredentials(
     tenantId: string,
-    channel: Channel
+    channel: Channel,
+    providerConfigId?: string
   ): Record<string, string> | null {
-    const row = this.db
-      .prepare(
-        `SELECT credentials_enc FROM provider_configs
-         WHERE tenant_id = ? AND channel = ? AND credentials_enc IS NOT NULL
-         LIMIT 1`
-      )
-      .get(tenantId, channel) as { credentials_enc: string } | undefined;
-    if (!row?.credentials_enc) return null;
+    const row = (
+      providerConfigId
+        ? this.db
+            .prepare(
+              `SELECT credentials_enc FROM provider_configs
+               WHERE id = ? AND tenant_id = ? AND credentials_enc IS NOT NULL
+               LIMIT 1`
+            )
+            .get(providerConfigId, tenantId)
+        : undefined
+    ) as { credentials_enc: string } | undefined;
+
+    const fallbackRow =
+      row ??
+      (this.db
+        .prepare(
+          `SELECT credentials_enc FROM provider_configs
+           WHERE tenant_id = ? AND channel = ? AND credentials_enc IS NOT NULL
+           LIMIT 1`
+        )
+        .get(tenantId, channel) as { credentials_enc: string } | undefined);
+
+    if (!fallbackRow?.credentials_enc) return null;
     try {
-      return decryptSecretJson(row.credentials_enc);
+      return decryptSecretJson(fallbackRow.credentials_enc);
     } catch {
       return null;
     }
@@ -1381,12 +1397,51 @@ export class PinguDatabase {
     return row ? this.mapSchedule(row) : undefined;
   }
 
+  public deleteWebhookEvent(providerName: string, externalEventId: string): void {
+    this.db
+      .prepare('DELETE FROM webhook_events WHERE provider_name = ? AND external_event_id = ?')
+      .run(providerName, externalEventId);
+  }
+
   public updateRecurringSchedule(
     scheduleId: string,
-    patch: Partial<Pick<RecurringSchedule, 'status' | 'next_run_at'>>
+    patch: Partial<
+      Pick<
+        RecurringSchedule,
+        'name' | 'cron_expression' | 'timezone' | 'policy_id' | 'template_id' | 'recipient' | 'payload' | 'status' | 'next_run_at'
+      >
+    >
   ): void {
     const fields: string[] = [];
-    const values: Array<string> = [];
+    const values: Array<string | null> = [];
+    if (patch.name !== undefined) {
+      fields.push('name = ?');
+      values.push(patch.name);
+    }
+    if (patch.cron_expression !== undefined) {
+      fields.push('cron_expression = ?');
+      values.push(patch.cron_expression);
+    }
+    if (patch.timezone !== undefined) {
+      fields.push('timezone = ?');
+      values.push(patch.timezone);
+    }
+    if (patch.policy_id !== undefined) {
+      fields.push('policy_id = ?');
+      values.push(patch.policy_id);
+    }
+    if (patch.template_id !== undefined) {
+      fields.push('template_id = ?');
+      values.push(patch.template_id);
+    }
+    if (patch.recipient !== undefined) {
+      fields.push('recipient_json = ?');
+      values.push(JSON.stringify(patch.recipient));
+    }
+    if (patch.payload !== undefined) {
+      fields.push('payload_json = ?');
+      values.push(JSON.stringify(patch.payload));
+    }
     if (patch.status !== undefined) {
       fields.push('status = ?');
       values.push(patch.status);
@@ -1398,6 +1453,37 @@ export class PinguDatabase {
     if (fields.length === 0) return;
     values.push(scheduleId);
     this.db.prepare(`UPDATE recurring_schedules SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  }
+
+  public deleteRecurringSchedule(
+    scheduleId: string,
+    tenantId: string
+  ): { deleted: boolean; inUse?: boolean } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.getRecurringSchedule(scheduleId);
+      if (!existing || existing.tenant_id !== tenantId) {
+        this.db.exec('COMMIT');
+        return { deleted: false };
+      }
+      const refs = (
+        this.db
+          .prepare('SELECT COUNT(*) as count FROM notification_jobs WHERE recurring_schedule_id = ?')
+          .get(scheduleId) as { count: number }
+      ).count;
+      if (refs > 0) {
+        this.db.exec('COMMIT');
+        return { deleted: false, inUse: true };
+      }
+      this.db
+        .prepare('DELETE FROM recurring_schedules WHERE id = ? AND tenant_id = ?')
+        .run(scheduleId, tenantId);
+      this.db.exec('COMMIT');
+      return { deleted: true };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public getAnalyticsSummary(tenantId: string = DEFAULT_TENANT_ID): AnalyticsSummary {

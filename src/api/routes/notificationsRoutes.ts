@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import { CHANNEL_ADAPTERS } from '../../adapters/channelAdapters.ts';
 import type { PinguDatabase } from '../../db/database.ts';
 import { computeNextRunAfter } from '../../engine/cron.ts';
 import type { NotificationOrchestrator } from '../../engine/orchestrator.ts';
 import type {
   Channel,
+  FallbackPolicy,
   JobStatus,
   NotificationPayload,
   PolicyPriority,
@@ -12,6 +14,43 @@ import type {
   RecurringSchedule,
 } from '../../shared/types.ts';
 import { requireRole } from '../middleware/auth.ts';
+
+const VALID_PRIORITIES = new Set<PolicyPriority>(['LOW', 'NORMAL', 'HIGH', 'CRITICAL']);
+
+function validatePolicyStepBounds(step: {
+  max_retries?: number;
+  base_delay_sec?: number;
+  max_backoff_sec?: number;
+  ack_timeout_sec?: number;
+}): string | null {
+  if (step.max_retries !== undefined) {
+    if (!Number.isInteger(step.max_retries) || step.max_retries < 0 || step.max_retries > 10) {
+      return 'max_retries must be an integer between 0 and 10';
+    }
+  }
+  for (const [label, val] of [
+    ['base_delay_sec', step.base_delay_sec],
+    ['max_backoff_sec', step.max_backoff_sec],
+    ['ack_timeout_sec', step.ack_timeout_sec],
+  ] as const) {
+    if (val !== undefined) {
+      if (!Number.isFinite(val) || val < 1 || val > 86_400) {
+        return `${label} must be a number between 1 and 86400`;
+      }
+    }
+  }
+  return null;
+}
+
+function hasEligibleChannel(policy: FallbackPolicy, recipient: RecipientInfo): boolean {
+  const optOuts = new Set(recipient.opt_outs ?? []);
+  return policy.steps.some((step) => {
+    if (optOuts.has(step.channel)) return false;
+    const adapter = CHANNEL_ADAPTERS[step.channel];
+    const contact = adapter.getContact(recipient);
+    return Boolean(contact && adapter.validateContact(contact).valid);
+  });
+}
 
 function parsePositiveLimitQuery(raw: string | undefined): { valid: true; value?: number } | { valid: false } {
   if (raw === undefined || raw === '') return { valid: true, value: undefined };
@@ -206,9 +245,61 @@ export function registerNotificationRoutes(
     }
   );
 
+  app.get('/v1/notifications/:id/attempts', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const job = db.getJob(id);
+    if (!job || job.tenant_id !== request.auth!.tenantId) {
+      return reply.status(404).send({
+        error: { code: 'NOT_FOUND', message: `Notification "${id}" not found` },
+      });
+    }
+    return { items: db.listAttemptsForJob(id) };
+  });
+
+  app.post(
+    '/v1/notifications/:id/duplicate',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const source = db.getJob(id);
+      if (!source || source.tenant_id !== request.auth!.tenantId) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: `Notification "${id}" not found` },
+        });
+      }
+      const body = (request.body ?? {}) as { scheduled_at?: string | null };
+      const { job } = await orchestrator.scheduleNotification({
+        tenant_id: source.tenant_id,
+        policy_id: source.policy_id,
+        template_id: source.template_id,
+        scheduled_at: body.scheduled_at ?? null,
+        recipient: source.recipient,
+        variables: source.payload.variables,
+        message_override: source.payload.message_override,
+        metadata: { ...source.metadata, duplicated_from: source.id },
+      });
+      return reply.status(202).send({
+        notification_id: job.id,
+        status: job.status,
+        policy_id: job.policy_id,
+        scheduled_at: job.scheduled_at,
+        created_at: job.created_at,
+      });
+    }
+  );
+
   // 2. Fallback Policies API
   app.get('/v1/policies', async (request) => {
     return { items: db.listPolicies(request.auth!.tenantId) };
+  });
+
+  app.get('/v1/policies/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const policy = db.getPolicy(id);
+    if (!policy || policy.tenant_id !== request.auth!.tenantId) {
+      return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Policy not found' } });
+    }
+    return policy;
   });
 
   app.post(
@@ -234,6 +325,17 @@ export function registerNotificationRoutes(
         return reply.status(400).send({
           error: { code: 'INVALID_REQUEST', message: 'name and non-empty steps array are required' },
         });
+      }
+      if (body.priority !== undefined && !VALID_PRIORITIES.has(body.priority)) {
+        return reply.status(400).send({
+          error: { code: 'INVALID_REQUEST', message: 'priority must be LOW, NORMAL, HIGH, or CRITICAL' },
+        });
+      }
+      for (const s of body.steps) {
+        const err = validatePolicyStepBounds(s);
+        if (err) {
+          return reply.status(400).send({ error: { code: 'INVALID_REQUEST', message: err } });
+        }
       }
 
       const created = db.createPolicy({
@@ -275,6 +377,19 @@ export function registerNotificationRoutes(
           ack_timeout_sec: number;
         }>;
       };
+      if (body.priority !== undefined && !VALID_PRIORITIES.has(body.priority)) {
+        return reply.status(400).send({
+          error: { code: 'INVALID_REQUEST', message: 'priority must be LOW, NORMAL, HIGH, or CRITICAL' },
+        });
+      }
+      if (body.steps) {
+        for (const s of body.steps) {
+          const err = validatePolicyStepBounds(s);
+          if (err) {
+            return reply.status(400).send({ error: { code: 'INVALID_REQUEST', message: err } });
+          }
+        }
+      }
       const updated = db.updatePolicy(id, request.auth!.tenantId, body);
       if (!updated) {
         return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Policy not found' } });
@@ -304,6 +419,15 @@ export function registerNotificationRoutes(
   // 3. Templates API
   app.get('/v1/templates', async (request) => {
     return { items: db.listTemplates(request.auth!.tenantId) };
+  });
+
+  app.get('/v1/templates/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const tpl = db.getTemplate(id);
+    if (!tpl || tpl.tenant_id !== request.auth!.tenantId) {
+      return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Template not found' } });
+    }
+    return tpl;
   });
 
   app.post(
@@ -412,6 +536,14 @@ export function registerNotificationRoutes(
       }
 
       const tz = body.timezone ?? 'UTC';
+      if (!hasEligibleChannel(policy, body.recipient)) {
+        return reply.status(422).send({
+          error: {
+            code: 'NO_ELIGIBLE_CHANNEL',
+            message: 'Recipient has no valid, non-opted-out contact details matching any channel in the policy',
+          },
+        });
+      }
       let nextRun: Date;
       try {
         nextRun = computeNextRunAfter(body.cron_expression, new Date(), tz);
@@ -439,6 +571,121 @@ export function registerNotificationRoutes(
       };
       db.insertRecurringSchedule(schedule);
       return reply.status(201).send(schedule);
+    }
+  );
+
+  app.get('/v1/schedules/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const sched = db.getRecurringSchedule(id);
+    if (!sched || sched.tenant_id !== request.auth!.tenantId) {
+      return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Schedule not found' } });
+    }
+    return sched;
+  });
+
+  app.patch(
+    '/v1/schedules/:id',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const existing = db.getRecurringSchedule(id);
+      if (!existing || existing.tenant_id !== request.auth!.tenantId) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Schedule not found' } });
+      }
+      const body = (request.body ?? {}) as {
+        name?: string;
+        policy_id?: string;
+        template_id?: string | null;
+        cron_expression?: string;
+        timezone?: string;
+        recipient?: RecipientInfo;
+        variables?: Record<string, string>;
+      };
+
+      const nextPolicyId = body.policy_id ?? existing.policy_id;
+      const policy = db.getPolicy(nextPolicyId);
+      if (!policy || policy.tenant_id !== request.auth!.tenantId) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: `Fallback policy "${nextPolicyId}" not found` },
+        });
+      }
+
+      const nextTemplateId =
+        body.template_id !== undefined
+          ? body.template_id
+            ? String(body.template_id).trim()
+            : null
+          : existing.template_id;
+      if (nextTemplateId) {
+        const tpl = db.getTemplate(nextTemplateId);
+        if (!tpl || tpl.tenant_id !== request.auth!.tenantId) {
+          return reply.status(404).send({
+            error: { code: 'NOT_FOUND', message: `Template "${nextTemplateId}" not found` },
+          });
+        }
+      }
+
+      const nextRecipient = body.recipient ?? existing.recipient;
+      if (!hasEligibleChannel(policy, nextRecipient)) {
+        return reply.status(422).send({
+          error: {
+            code: 'NO_ELIGIBLE_CHANNEL',
+            message: 'Recipient has no valid, non-opted-out contact details matching any channel in the policy',
+          },
+        });
+      }
+
+      const nextCron = body.cron_expression ?? existing.cron_expression;
+      const nextTz = body.timezone ?? existing.timezone;
+      let nextRunAt = existing.next_run_at;
+      if (body.cron_expression !== undefined || body.timezone !== undefined) {
+        try {
+          nextRunAt = computeNextRunAfter(nextCron, new Date(), nextTz).toISOString();
+        } catch (err) {
+          return reply.status(400).send({
+            error: {
+              code: 'INVALID_REQUEST',
+              message: err instanceof Error ? err.message : 'Invalid cron_expression or timezone',
+            },
+          });
+        }
+      }
+
+      db.updateRecurringSchedule(id, {
+        name: body.name ?? existing.name,
+        policy_id: nextPolicyId,
+        template_id: nextTemplateId,
+        cron_expression: nextCron,
+        timezone: nextTz,
+        recipient: nextRecipient,
+        payload:
+          body.variables !== undefined
+            ? { ...existing.payload, variables: body.variables }
+            : existing.payload,
+        next_run_at: nextRunAt,
+      });
+      return db.getRecurringSchedule(id);
+    }
+  );
+
+  app.delete(
+    '/v1/schedules/:id',
+    { preHandler: requireRole(['ADMIN', 'DEVELOPER']) },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const res = db.deleteRecurringSchedule(id, request.auth!.tenantId);
+      if (res.inUse) {
+        return reply.status(409).send({
+          error: {
+            code: 'STATE_CONFLICT',
+            message: 'Schedule is referenced by existing notifications; pause it instead',
+          },
+        });
+      }
+      if (!res.deleted) {
+        return reply.status(404).send({ error: { code: 'NOT_FOUND', message: 'Schedule not found' } });
+      }
+      return { id, deleted: true };
     }
   );
 

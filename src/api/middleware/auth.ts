@@ -21,6 +21,16 @@ export class TenantRateLimiter {
 
   public check(key: string, nowMs: number = Date.now()): { allowed: boolean; retryAfterSec: number } {
     const cutoff = nowMs - this.windowMs;
+    if (this.windows.size > 500) {
+      for (const [k, list] of this.windows.entries()) {
+        const recent = list.filter((ts) => ts > cutoff);
+        if (recent.length === 0) {
+          this.windows.delete(k);
+        } else {
+          this.windows.set(k, recent);
+        }
+      }
+    }
     const timestamps = (this.windows.get(key) ?? []).filter((ts) => ts > cutoff);
 
     if (timestamps.length >= this.maxRequests) {
