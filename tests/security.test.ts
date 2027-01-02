@@ -331,6 +331,7 @@ describe('Security Hardening Regression Tests', () => {
     assert.equal(match[2], expectedHmac);
 
     // Slow/hanging webhook must NOT block job lock or app.close() shutdown
+    let fetchStarted = false;
     let abortedOnShutdown = false;
     const ctx2 = await buildPinguServer({
       dbPath: ':memory:',
@@ -339,6 +340,7 @@ describe('Security Hardening Regression Tests', () => {
       outboundWebhookTimeoutMs: 30_000,
       outboundFetch: ((_url, init) =>
         new Promise((_resolve, reject) => {
+          fetchStarted = true;
           init?.signal?.addEventListener('abort', () => {
             abortedOnShutdown = true;
             reject(init.signal?.reason ?? new Error('aborted'));
@@ -370,6 +372,8 @@ describe('Security Hardening Regression Tests', () => {
       ).json();
       return d.status === 'DELIVERED';
     });
+    // Ensure the outbound webhook request is actually in flight (past DNS validation) before closing
+    await waitFor(() => fetchStarted);
 
     const closeStart = Date.now();
     await ctx2.app.close();
